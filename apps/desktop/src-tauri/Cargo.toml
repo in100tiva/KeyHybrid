@@ -24,7 +24,7 @@ getrandom = "0.4"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 tokio = { version = "1", features = ["full"] }
 argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "password-hash"] }
-aes-gcm = "0.10"
+aes-gcm = "0.11"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 keyring = { version = "3", features = ["windows-native"] }
