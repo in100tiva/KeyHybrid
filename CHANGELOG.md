@@ -6,6 +6,8 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o 
 
 ## [Não publicado]
 
+## [0.3.0] - 2026-12-02
+
 ### Adicionado
 
 - **Último uso persistido** ([#87](https://github.com/in100tiva/KeyHybrid/issues/87)): o último uso de cada chave fica gravado no cofre e aparece como `dias_sem_uso` na listagem autenticada e no `kh list --json`. Sobrevive ao restart do gateway; a coluna é semeada com a data da atualização. A escrita grava só a coluna `ultimo_uso_em`, no primeiro uso de cada dia (UTC). Contam como uso a revelação (`kh run` e clientes que guardam o segredo em cache, inclusive a resposta 304), o `/v1` e o proxy; o `/v1/models` não conta.
@@ -109,6 +111,7 @@ Primeira versão pública do KeyHybrid: cofre *zero-knowledge* de chaves de IA c
 
 - Não há migração: esta é a primeira release pública. Use a seção *Abrir issue* para relatar incompatibilidades.
 
+[0.3.0]: https://github.com/in100tiva/KeyHybrid/releases/tag/v0.3.0
 [0.2.0]: https://github.com/in100tiva/KeyHybrid/releases/tag/v0.2.0
 [0.1.0]: https://github.com/in100tiva/KeyHybrid/releases/tag/v0.1.0
-[Não publicado]: https://github.com/in100tiva/KeyHybrid/compare/v0.2.0...HEAD
+[Não publicado]: https://github.com/in100tiva/KeyHybrid/compare/v0.3.0...HEAD
