@@ -7,20 +7,22 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 )
 
-// O gateway devolve tudo o que o KeySafeView tem; o kh list só pode repassar alias, tipo, provedor e modelo
+// O gateway devolve tudo o que o KeySafeView tem; o kh list só pode repassar alias, tipo, provedor, modelo e dias sem uso
 func TestKhListSemSegredo(t *testing.T) {
 	const token = "token-local-de-teste-abcdef"
+	dias := 12
 	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet || r.URL.Path != "/api/keyhybrid/keys" || r.Header.Get("X-KeyHybrid-Token") != token {
 			http.Error(w, "não", http.StatusUnauthorized)
 			return
 		}
 		_ = json.NewEncoder(w).Encode([]KeySafeView{
-			{Id: "id-sigiloso", Alias: "openrouter", Provider: "openrouter", MaskedKey: segredoTeste, VirtualToken: "kh-openrouter", DefaultModel: "openrouter/auto", Active: true, Kind: "ai", AuthHeader: "cabecalho-sigiloso"},
+			{Id: "id-sigiloso", Alias: "openrouter", Provider: "openrouter", MaskedKey: segredoTeste, VirtualToken: "kh-openrouter", DefaultModel: "openrouter/auto", Active: true, Kind: "ai", AuthHeader: "cabecalho-sigiloso", DiasSemUso: &dias},
 			{Id: "id-sigiloso", Alias: "supabase", Provider: "supabase", MaskedKey: segredoTeste, Kind: "service", BaseURL: "https://url-sigilosa.example", AuthHeader: "cabecalho-sigiloso"},
 		})
 	}))
@@ -65,8 +67,19 @@ func TestKhListSemSegredo(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &items); err != nil || len(items) != 2 {
 		t.Fatalf("JSON inválido: %v\n%s", err, out.String())
 	}
-	if items[1]["kind"] != "service" || len(items[0]) != 4 {
+	if items[1]["kind"] != "service" || items[0]["dias_sem_uso"] != float64(12) || items[1]["dias_sem_uso"] != nil {
 		t.Fatalf("campos inesperados: %v", items)
+	}
+	// Igualdade exata: qualquer campo novo do KeySafeView que vazar para o kh list quebra aqui
+	for i, item := range items {
+		chaves := make([]string, 0, len(item))
+		for k := range item {
+			chaves = append(chaves, k)
+		}
+		sort.Strings(chaves)
+		if want := "alias,default_model,dias_sem_uso,kind,provider"; strings.Join(chaves, ",") != want {
+			t.Fatalf("item %d: campos = %v, quero %s", i, chaves, want)
+		}
 	}
 
 	if code := listCmd([]string{"--xml"}, &out); code != 2 {

@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -183,7 +184,11 @@ func originAllowedWithConfig(origin, host string, cfg ServerConfig) bool {
 	return false
 }
 
+// No serviço de sistema o token de uso mora fora do KEYHYBRID_HOME (ex.: /run/keyhybrid/cli.token), legível pelo grupo do serviço
 func cliTokenPath() string {
+	if p := strings.TrimSpace(os.Getenv("KEYHYBRID_CLI_TOKEN_FILE")); p != "" {
+		return p
+	}
 	return filepath.Join(homeDir(), ".keyhybrid", ".cli.token")
 }
 
@@ -193,9 +198,19 @@ func revealTokenPath() string {
 }
 
 // Token local de 32 bytes em hex: rotacionado a cada boot do gateway (KH-12).
-// Quem não lê ~/.keyhybrid não usa o cofre por HTTP.
+// Quem não lê o arquivo do token (~/.keyhybrid, ou KEYHYBRID_CLI_TOKEN_FILE no serviço) não usa o cofre por HTTP.
 func loadOrCreateCLIToken() string {
 	path := cliTokenPath()
+	if strings.TrimSpace(os.Getenv("KEYHYBRID_CLI_TOKEN_FILE")) != "" {
+		tok := os.Getenv("KEYHYBRID_FORCE_TOKEN")
+		if len(tok) != 64 {
+			tok = novoTokenLocal()
+		}
+		if err := gravarTokenDoGrupo(path, tok); err != nil {
+			log.Fatal("[KeyHybrid] ", err)
+		}
+		return tok
+	}
 	if force := os.Getenv("KEYHYBRID_FORCE_TOKEN"); len(force) == 64 {
 		_ = os.MkdirAll(filepath.Dir(path), 0700)
 		_ = os.WriteFile(path, []byte(force), 0600)
@@ -211,15 +226,61 @@ func loadOrCreateRevealToken() string {
 
 func rotacionarToken(path string) string {
 	_ = os.MkdirAll(filepath.Dir(path), 0700)
-	raw := make([]byte, 32)
-	if _, err := io.ReadFull(rand.Reader, raw); err != nil {
-		log.Fatal("[KeyHybrid] falha ao gerar token local: ", err) // nunca semente fixa
-	}
-	tok := hex.EncodeToString(raw)
+	tok := novoTokenLocal()
 	if err := os.WriteFile(path, []byte(tok), 0600); err != nil {
 		log.Fatal("[KeyHybrid] falha ao gravar token local: ", err)
 	}
 	return tok
+}
+
+func novoTokenLocal() string {
+	raw := make([]byte, 32)
+	if _, err := io.ReadFull(rand.Reader, raw); err != nil {
+		log.Fatal("[KeyHybrid] falha ao gerar token local: ", err) // nunca semente fixa
+	}
+	return hex.EncodeToString(raw)
+}
+
+// temporário + rename troca um link plantado no caminho em vez de segui-lo, e o 0640 vai no handle (fchmod não sofre o umask) antes de o arquivo aparecer
+func gravarTokenDoGrupo(path, tok string) error {
+	// dentro do KEYHYBRID_HOME ficam a chave mestra, o cofre e o token de revelação: o rename os trocaria
+	// caminho relativo precisa virar absoluto: o Rel com base absoluta e dir relativo falha e pularia a trava
+	dir, err := filepath.Abs(filepath.Dir(path))
+	if err == nil {
+		dir, err = filepath.EvalSymlinks(dir)
+	}
+	if err != nil {
+		return fmt.Errorf("falha ao gravar o token de uso do serviço em %s: %w", path, err)
+	}
+	base, _ := filepath.Abs(filepath.Join(homeDir(), ".keyhybrid"))
+	if resolved, err := filepath.EvalSymlinks(base); err == nil {
+		base = resolved
+	}
+	if rel, err := filepath.Rel(base, dir); err != nil || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))) {
+		return fmt.Errorf("KEYHYBRID_CLI_TOKEN_FILE=%s fica dentro de %s, onde moram a chave mestra selada, o cofre e o token de revelação; use um caminho fora dela (ex.: /run/keyhybrid/cli.token)", path, base)
+	}
+	var tmp string
+	f, err := os.CreateTemp(dir, ".cli.token.tmp-*")
+	if err == nil {
+		tmp = f.Name()
+		err = f.Chmod(0640)
+		if err == nil {
+			_, err = f.WriteString(tok)
+		}
+		if cerr := f.Close(); err == nil {
+			err = cerr
+		}
+		if err == nil {
+			err = os.Rename(f.Name(), path)
+		}
+	}
+	if err != nil {
+		if tmp != "" {
+			_ = os.Remove(tmp)
+		}
+		return fmt.Errorf("falha ao gravar o token de uso do serviço em %s: %w", path, err)
+	}
+	return nil
 }
 
 // Só o cabeçalho próprio, em tempo constante; Authorization e X-KeyHybrid-Token não valem aqui

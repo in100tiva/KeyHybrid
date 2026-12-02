@@ -146,10 +146,12 @@ O agente usa só o `~/.keyhybrid/.cli.token` (proxy, `/v1`). O `kh run` lê sozi
 
 ```bash
 kh list          # tabela: ALIAS, TIPO (IA/serviço), PROVEDOR, MODELO PADRÃO
-kh list --json   # [{"alias":"openrouter","kind":"ai","provider":"openrouter","default_model":"openrouter/auto"}, …]
+kh list --json   # [{"alias":"openrouter","kind":"ai","provider":"openrouter","default_model":"openrouter/auto","dias_sem_uso":3}, …]
 ```
 
 Usa o token local (`~/.keyhybrid/.cli.token`) e o mesmo `KH_GATEWAY` do `kh run`. Nunca mostra segredo, máscara, token virtual, URL base nem cabeçalho de autenticação; em chave de serviço, `default_model` vem vazio.
+
+`dias_sem_uso` conta os períodos inteiros de 24 h desde o último uso registrado da chave pelo gateway ou desde a última gravação dela (cadastro, edição ou rotação), o que for mais recente. O horário gravado é o do primeiro uso de cada dia (UTC), então a conta pode sair um dia acima do tempo real desde a última chamada. Contam como uso a revelação (`kh run` e clientes que guardam o segredo em cache, inclusive a resposta 304) e as chamadas pelo `/v1` e pelo proxy. O `/v1/models` não conta. Revelar um namespace inteiro conta como uso de todas as chaves dele. Nas chaves que já existiam, a contagem começa na atualização para esta versão. No `kh list --json` o campo vem sempre, com `null` quando o gateway é anterior a esta versão ou não aceitou o token. A tabela do `kh list` não mostra a coluna.
 
 ## Importar um `.env`
 
@@ -321,6 +323,20 @@ O `install_linux.sh` deixa o gateway como serviço do usuário (`keyhybrid.servi
 No Linux a chave mestra fica no chaveiro do sistema (Secret Service), que destrava no login. Se o serviço subir antes disso, o gateway espera até 60 s pelo chaveiro, sai com `a chave mestra está no chaveiro do sistema (Secret Service), mas não foi lida…` e o systemd tenta de novo (`Restart=on-failure`) até você entrar na sessão. Ele nunca cria chave nova nesse caso. Se o chaveiro foi recriado e o item sumiu, restaure o `.khvault`: mova a pasta `~/.keyhybrid/pb_data` e o `~/.keyhybrid/.master.key.wrapped` para outro lugar e use **Backup** → **Restaurar backup** no app. No log, `AVISO: chave mestra ainda EM CLARO` quer dizer que a migração do arquivo antigo não aconteceu (chaveiro indisponível) e será tentada de novo no próximo boot.
 
 O token local (`~/.keyhybrid/.cli.token`) é trocado a cada início do gateway, mas só depois que ele conseguiu a porta 8090. Uma segunda instância que encontra a porta ocupada sai com `porta 127.0.0.1:8090 ocupada (outro KeyHybrid já está rodando?); token local mantido` e não mexe no token de quem está atendendo.
+
+## Serviço de sistema
+
+Duas variáveis preparam o gateway para rodar como serviço de sistema, com um usuário próprio. Sem elas, nada muda: o modo de usuário continua como descrito acima. A unit de sistema e o instalador desse modo ainda não fazem parte desta versão.
+
+- **`KEYHYBRID_REQUIRE_KEK=1`**: a chave mestra só existe selada por uma KEK externa, lida de `$CREDENTIALS_DIRECTORY/master.key` (`LoadCredentialEncrypted=` do systemd) ou de `KEYHYBRID_KEK_FD`. Com a variável ligada:
+  - sem KEK, o gateway sai com um erro que cita `KEYHYBRID_REQUIRE_KEK` e não cria chave; nunca usa o chaveiro da sessão nem grava a chave em claro;
+  - um cofre cuja chave mestra está no chaveiro da sessão é recusado: leve as chaves para o cofre do serviço pelo backup `.khvault`;
+  - uma chave antiga em claro só é aceita depois de selada pela KEK e gravada; se isso falhar, o gateway sai com erro;
+  - a trava é explícita de propósito: se o modo fosse detectado sozinho, uma credencial que sumisse faria o gateway voltar para o chaveiro ou para o arquivo em claro sem ninguém perceber;
+  - não vale no Windows, onde a chave é selada pelo DPAPI.
+- **`KEYHYBRID_CLI_TOKEN_FILE=<caminho>`**: o token local (o do proxy e do `kh list`) passa a morar nesse caminho, no lugar de `$KEYHYBRID_HOME/.keyhybrid/.cli.token`. O caminho precisa ficar fora de `$KEYHYBRID_HOME` (ex.: `/run/keyhybrid/cli.token`): lá moram o token de revelação e a chave mestra selada, e o gateway substitui o arquivo apontado; um caminho dentro de `$KEYHYBRID_HOME/.keyhybrid` faz o gateway sair com erro. O gateway grava o arquivo com permissão `0640`, para o grupo do serviço ler (o grupo é o do processo do gateway, ou o do diretório se ele tiver setgid: use um grupo próprio do serviço, ex.: `Group=keyhybrid-cli` na unit); se não conseguir mudar a permissão, sai com erro. O diretório precisa existir, ser do usuário do serviço e deixar o grupo entrar sem gravar (ex.: `RuntimeDirectory=` com `RuntimeDirectoryMode=0750`); se ele não existir, o gateway sai com erro e não o cria. No Windows o `0640` não se aplica: o arquivo herda as permissões da pasta. Os comandos `kh` que usam o token local também leem desse caminho quando a variável está definida. O token de revelação não muda: continua `0600` em `$KEYHYBRID_HOME/.keyhybrid`.
+
+Com o gateway rodando como outro usuário, o token de revelação fica fora do alcance do seu usuário, e o `kh run` não lê o token de revelação do serviço: sai com `token de revelação ausente` ou, se sobrou o arquivo do modo de usuário, com `token recusado`. Para subir ou reiniciar o serviço de sistema: `sudo systemctl start keyhybrid.service` ou `sudo systemctl restart keyhybrid.service`.
 
 ## Limitações conhecidas
 
