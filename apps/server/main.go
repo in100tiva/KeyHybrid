@@ -78,6 +78,8 @@ type KeySafeView struct {
 	// Só com token autorizado e depois do primeiro uso desde que o gateway subiu (#55)
 	LastUsedAt string `json:"last_used_at,omitempty"`
 	LastStatus int    `json:"last_status,omitempty"`
+	// Dias desde o último uso persistido ou a última gravação da chave, o que for mais recente (#87)
+	DiasSemUso *int `json:"dias_sem_uso,omitempty"`
 }
 
 // O que a listagem mostra sem token: provider, base_url e auth_header dariam
@@ -185,6 +187,9 @@ func keyView(rec *core.Record) KeySafeView {
 	}
 	if u, ok := lastUsage(v.Alias); ok {
 		v.LastUsedAt, v.LastStatus = u.at.Format(time.RFC3339), u.status
+	}
+	if d, ok := diasSemUso(rec, time.Now()); ok {
+		v.DiasSemUso = &d
 	}
 	if kind == "service" {
 		v.BaseURL = rec.GetString("base_url")
@@ -524,6 +529,7 @@ var errSegredoIlegivel = errors.New("segredo não decifra")
 func segredoDoRegistro(evt *core.RequestEvent, rec *core.Record) (string, error) {
 	s, err := decryptRecordSecret(rec)
 	if err == nil {
+		marcarUso(evt.App, rec)
 		return s, nil
 	}
 	alias := rec.GetString("alias")
@@ -570,6 +576,7 @@ func vincularBootstrapVaultKeys(app core.App) {
 		if err := e.Next(); err != nil {
 			return err
 		}
+		precisaSemear := false
 
 		_, err := app.FindCollectionByNameOrId("vault_keys")
 		if err != nil {
@@ -623,6 +630,9 @@ func vincularBootstrapVaultKeys(app core.App) {
 			collection.Fields.Add(&core.JSONField{
 				Name: "extra_headers",
 			})
+			collection.Fields.Add(&core.TextField{
+				Name: "ultimo_uso_em", // RFC3339 UTC, interno: sai na API só como dias_sem_uso
+			})
 
 			collection.AddIndex("idx_vault_namespace_alias", true, "LOWER(namespace), LOWER(alias)", "")
 
@@ -661,9 +671,15 @@ func vincularBootstrapVaultKeys(app core.App) {
 					col.AddIndex("idx_vault_namespace_alias", true, "LOWER(namespace), LOWER(alias)", "")
 					changed = true
 				}
+				if col.Fields.GetByName("ultimo_uso_em") == nil {
+					col.Fields.Add(&core.TextField{Name: "ultimo_uso_em"})
+					changed = true
+					precisaSemear = true
+				}
 				if changed {
 					if err := app.Save(col); err != nil {
 						log.Printf("[KeyHybrid] Erro ao atualizar coleção vault_keys: %v\n", err)
+						precisaSemear = false
 					}
 				}
 			}
@@ -673,6 +689,7 @@ func vincularBootstrapVaultKeys(app core.App) {
 		if recs, err := app.FindAllRecords("vault_keys"); err == nil {
 			now := time.Now().UTC().Format(time.RFC3339)
 			for _, r := range recs {
+				r.IgnoreUnchangedFields(true) // grava só as colunas migradas: não desfaz rotação feita por outro processo
 				dirty := false
 				if int(r.GetFloat("version")) <= 0 {
 					r.Set("version", 1)
@@ -695,12 +712,25 @@ func vincularBootstrapVaultKeys(app core.App) {
 					r.Set("secret_key", enc)
 					dirty = true
 				}
+				// A contagem de "sem uso" começa no upgrade: o uso anterior não foi registrado
+				// simplificação: se o boot cair no meio deste laço, ou se o FindAllRecords falhar logo depois de criar a coluna, as chaves que faltaram não são semeadas no boot seguinte e contam do updated_at; trocar por RunInTransaction (Save da coleção + laço) se aparecer cofre com ultimo_uso_em vazio depois do upgrade
+				semear := precisaSemear && r.GetString("ultimo_uso_em") == ""
+				if semear {
+					r.Set("ultimo_uso_em", now)
+				}
 				if dirty {
 					if err := app.Save(r); err != nil {
 						log.Fatalf("[KeyHybrid] erro ao salvar chave na migração: %v", err)
 					}
+				} else if semear {
+					// registro antigo que não passa na validação atual não derruba o boot por causa da telemetria
+					if err := app.SaveNoValidate(r); err != nil {
+						log.Fatalf("[KeyHybrid] erro ao salvar chave na migração: %v", err)
+					}
 				}
 			}
+		} else {
+			log.Printf("[KeyHybrid] migração de vault_keys não rodou (semear ultimo_uso_em=%v): %v\n", precisaSemear, err)
 		}
 
 		return nil
@@ -969,7 +999,13 @@ func revealHandlerWithConfig(app core.App, revealToken string, cfg ServerConfig)
 		evt.Response.Header().Set("ETag", etag)
 
 		if etagMatches(evt.Request.Header.Get("If-None-Match"), etag) {
-			recordAudit(app, evt, actor, tokenIDOf(scopedTok), "reveal", ns, "", http.StatusNotModified)
+			// o cliente segue usando o segredo em cache: conta como uso, e o audit diz de quais chaves
+			nomes := make([]string, 0, len(resolved))
+			for _, item := range resolved {
+				marcarUso(app, item.rec)
+				nomes = append(nomes, item.keyName)
+			}
+			recordAudit(app, evt, actor, tokenIDOf(scopedTok), "reveal", ns, strings.Join(nomes, ","), http.StatusNotModified)
 			return evt.NoContent(http.StatusNotModified)
 		}
 

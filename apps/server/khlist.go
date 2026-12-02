@@ -17,7 +17,9 @@ type khListItem struct {
 	Kind         string `json:"kind"`
 	Provider     string `json:"provider"`
 	DefaultModel string `json:"default_model"`
-	Namespace    string `json:"namespace,omitempty"`
+	// sempre presente: null com gateway anterior ao #87 ou quando o gateway não aceitou o token
+	DiasSemUso *int   `json:"dias_sem_uso"`
+	Namespace  string `json:"namespace,omitempty"`
 }
 
 // kh list [--json] [-n|--namespace ns]: aliases do cofre pelo GET /api/keyhybrid/keys

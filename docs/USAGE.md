@@ -146,10 +146,12 @@ O agente usa só o `~/.keyhybrid/.cli.token` (proxy, `/v1`). O `kh run` lê sozi
 
 ```bash
 kh list          # tabela: ALIAS, TIPO (IA/serviço), PROVEDOR, MODELO PADRÃO
-kh list --json   # [{"alias":"openrouter","kind":"ai","provider":"openrouter","default_model":"openrouter/auto"}, …]
+kh list --json   # [{"alias":"openrouter","kind":"ai","provider":"openrouter","default_model":"openrouter/auto","dias_sem_uso":3}, …]
 ```
 
 Usa o token local (`~/.keyhybrid/.cli.token`) e o mesmo `KH_GATEWAY` do `kh run`. Nunca mostra segredo, máscara, token virtual, URL base nem cabeçalho de autenticação; em chave de serviço, `default_model` vem vazio.
+
+`dias_sem_uso` conta os períodos inteiros de 24 h desde o último uso registrado da chave pelo gateway ou desde a última gravação dela (cadastro, edição ou rotação), o que for mais recente. O horário gravado é o do primeiro uso de cada dia (UTC), então a conta pode sair um dia acima do tempo real desde a última chamada. Contam como uso a revelação (`kh run` e clientes que guardam o segredo em cache, inclusive a resposta 304) e as chamadas pelo `/v1` e pelo proxy. O `/v1/models` não conta. Revelar um namespace inteiro conta como uso de todas as chaves dele. Nas chaves que já existiam, a contagem começa na atualização para esta versão. No `kh list --json` o campo vem sempre, com `null` quando o gateway é anterior a esta versão ou não aceitou o token. A tabela do `kh list` não mostra a coluna.
 
 ## Importar um `.env`
 

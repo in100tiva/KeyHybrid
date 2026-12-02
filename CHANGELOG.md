@@ -6,6 +6,10 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o 
 
 ## [Não publicado]
 
+### Adicionado
+
+- **Último uso persistido** ([#87](https://github.com/in100tiva/KeyHybrid/issues/87)): o último uso de cada chave fica gravado no cofre e aparece como `dias_sem_uso` na listagem autenticada e no `kh list --json`. Sobrevive ao restart do gateway; a coluna é semeada com a data da atualização. A escrita grava só a coluna `ultimo_uso_em`, no primeiro uso de cada dia (UTC). Contam como uso a revelação (`kh run` e clientes que guardam o segredo em cache, inclusive a resposta 304), o `/v1` e o proxy; o `/v1/models` não conta.
+
 ### Alterado
 
 - **Licença**: o projeto passa de MIT para [Apache-2.0](LICENSE), que soma ao MIT a concessão explícita de patentes e a proteção de marca. As versões já publicadas (até a 0.2.0) continuam sob MIT.
