@@ -6,7 +6,7 @@ O KeyHybrid existe para **não** expor chaves de API. Por isso, falhas de segura
 
 | Versão | Suporte |
 | --- | --- |
-| `0.1.x` (última release) | ✅ Correções de segurança |
+| `0.3.x` (última release) | ✅ Correções de segurança |
 | Versões anteriores | ❌ Sem suporte — atualize |
 
 ## Como reportar uma vulnerabilidade
