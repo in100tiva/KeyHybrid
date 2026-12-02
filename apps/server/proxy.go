@@ -103,7 +103,7 @@ var (
 	}
 	proxyHTTPClient = &http.Client{
 		Transport:     proxyTransport,
-		Timeout:       120 * time.Second,
+		Timeout:       5 * time.Minute, // igual ao /v1: o Timeout conta a leitura do corpo e cortava streaming longo
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 
@@ -152,6 +152,37 @@ func buildProxyTarget(base, rest, rawQuery string) (string, error) {
 		return "", errors.New("caminho fora do destino")
 	}
 	return target, nil
+}
+
+// Com token escopado, um kh_st_ na query decodificada uma vez (query malformada também barra) ou num cabeçalho que seguiria
+// ao provedor barra a chamada. O valor do cabeçalho é conferido cru: um kh_st_ codificado nele passa. Caminho, corpo e
+// codificação dupla da query não são conferidos.
+// Pula os mesmos cabeçalhos que o forwardToServiceWithHeaders descarta, inclusive o do alias e os extra_headers.
+func tokenEscopadoVazaria(r *http.Request, authName string, extraHeaders map[string]string) bool {
+	q, err := url.QueryUnescape(r.URL.RawQuery)
+	if err != nil {
+		return true // query malformada: não dá para provar que o token não segue junto
+	}
+	if strings.Contains(strings.ToLower(q), scopedTokenPrefix) {
+		return true
+	}
+	for k, vs := range r.Header {
+		lk := strings.ToLower(k)
+		pular := stripRequestHeaders[lk] || hopByHopHeaders[lk] || strings.HasPrefix(lk, "proxy-") ||
+			strings.HasPrefix(lk, "x-keyhybrid-") || strings.EqualFold(k, authName)
+		for hk := range extraHeaders {
+			pular = pular || strings.EqualFold(k, hk)
+		}
+		if pular {
+			continue
+		}
+		for _, v := range vs {
+			if strings.Contains(strings.ToLower(v), scopedTokenPrefix) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func forwardToService(w http.ResponseWriter, r *http.Request, target, authName, authValue string) int {

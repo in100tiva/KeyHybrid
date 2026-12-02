@@ -364,6 +364,43 @@ func authorizeRequest(
 	return "anonymous", nil, http.StatusUnauthorized, "Token inválido ou ausente"
 }
 
+// tokenNoCabecalhoDoAlias aceita o kh_st_ no cabeçalho de autenticação do próprio alias (ex.: x-api-key,
+// x-goog-api-key), onde alguns SDKs põem a chave. Navegador não usa este caminho e o .cli.token nunca vale aqui.
+func tokenNoCabecalhoDoAlias(app core.App, r *http.Request, alias string) (actor string, scopedTok *ServiceToken, status int, msg string) {
+	if r.Header.Get("Origin") != "" || r.Header.Get("Sec-Fetch-Site") != "" {
+		return "anonymous", nil, http.StatusForbidden, "Token no cabeçalho do provedor não vale para navegador"
+	}
+	recs, err := app.FindAllRecords("vault_keys")
+	if err != nil {
+		log.Printf("[KeyHybrid] proxy: falha ao ler o cofre para o token no cabeçalho do alias %q: %v\n", alias, err)
+		return "anonymous", nil, http.StatusInternalServerError, "Falha ao consultar o cofre"
+	}
+	for _, rec := range recs {
+		if !isServiceKey(rec) || !strings.EqualFold(rec.GetString("alias"), alias) {
+			continue
+		}
+		name, prefix := rec.GetString("auth_header"), rec.GetString("auth_prefix")
+		v := strings.TrimSpace(r.Header.Get(name))
+		if len(v) < len(prefix) || !strings.EqualFold(v[:len(prefix)], prefix) {
+			continue
+		}
+		candidate := strings.TrimSpace(v[len(prefix):])
+		if !strings.HasPrefix(candidate, scopedTokenPrefix) {
+			continue
+		}
+		r.Header.Del(name) // o token não segue ao provedor; o forward põe a chave real no cabeçalho do registro resolvido
+		stTok, st, errMsg := authenticateScopedToken(app, candidate)
+		if st != 0 {
+			return "scoped-token", nil, st, errMsg
+		}
+		if !stTok.HasScope("proxy") {
+			return "scoped-token:" + stTok.Name, stTok, http.StatusForbidden, "Token sem escopo permitido para esta operação"
+		}
+		return "scoped-token:" + stTok.Name, stTok, 0, ""
+	}
+	return "anonymous", nil, http.StatusUnauthorized, "Token inválido ou ausente"
+}
+
 // Autoriza uma chamada /v1/*. Devolve o alias pedido ("" = chave ativa) ou status+corpo do erro.
 // Modo padrão: "Bearer kh-<alias>" de alias de IA existente (ou kh-default) dispensa o token local,
 // por compatibilidade com clientes OpenAI; modo estrito (--require-scoped-tokens) desativa o bypass

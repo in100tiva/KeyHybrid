@@ -9,9 +9,11 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o 
 ### Adicionado
 
 - **Último uso persistido** ([#87](https://github.com/in100tiva/KeyHybrid/issues/87)): o último uso de cada chave fica gravado no cofre e aparece como `dias_sem_uso` na listagem autenticada e no `kh list --json`. Sobrevive ao restart do gateway; a coluna é semeada com a data da atualização. A escrita grava só a coluna `ultimo_uso_em`, no primeiro uso de cada dia (UTC). Contam como uso a revelação (`kh run` e clientes que guardam o segredo em cache, inclusive a resposta 304), o `/v1` e o proxy; o `/v1/models` não conta.
+- **Token escopado no cabeçalho do provedor no `/proxy`** ([#85](https://github.com/in100tiva/KeyHybrid/issues/85)): o `/proxy/<alias>` aceita um `kh_st_…` com escopo `proxy` no próprio cabeçalho de autenticação do alias (`x-api-key`, `x-goog-api-key`), como mandam os SDKs que não usam `Authorization: Bearer`. O cabeçalho é apagado e a chave real segue no cabeçalho de autenticação do alias; requisição com `Origin` ou `Sec-Fetch-Site` sem token explícito recebe `403` (antes, sem token, era `401`), e o `.cli.token` não vale nesse cabeçalho. Com token escopado, um `kh_st_` na query ou em outro cabeçalho que seguiria ao provedor, ou uma query com escape inválido, dá `400`, e `TRACE`, `TRACK` e `CONNECT` (em qualquer caixa, também quando pedidos por `X-HTTP-Method-Override`, `X-HTTP-Method` ou `X-Method-Override`, inclusive em lista, com `_` no nome ou por `_method` na query) dão `405` em todo o `/proxy`.
 
 ### Alterado
 
+- **Teto do `/proxy`**: de 120 s para 5 min por chamada, igual ao `/v1`; o teto antigo cortava respostas longas em streaming.
 - **Licença**: o projeto passa de MIT para [Apache-2.0](LICENSE), que soma ao MIT a concessão explícita de patentes e a proteção de marca. As versões já publicadas (até a 0.2.0) continuam sob MIT.
 
 ## [0.2.0] - 2026-11-27
