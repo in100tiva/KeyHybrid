@@ -236,7 +236,7 @@ fn seal(plaintext: &[u8], passphrase: &str) -> Result<Vec<u8>, String> {
     let cipher = Aes256Gcm::new_from_slice(key.as_ref()).map_err(|e| e.to_string())?;
     let ct = cipher
         .encrypt(
-            Nonce::from_slice(&header[26..HEADER_LEN]),
+            &Nonce::try_from(&header[26..HEADER_LEN]).map_err(|e| e.to_string())?,
             Payload {
                 msg: plaintext,
                 aad: &header,
@@ -262,7 +262,7 @@ fn open(data: &[u8], passphrase: &str) -> Result<Zeroizing<Vec<u8>>, String> {
     let cipher = Aes256Gcm::new_from_slice(key.as_ref()).map_err(|e| e.to_string())?;
     cipher
         .decrypt(
-            Nonce::from_slice(&data[26..HEADER_LEN]),
+            &Nonce::try_from(&data[26..HEADER_LEN]).map_err(|_| ERR_CORROMPIDO.to_string())?,
             Payload {
                 msg: &data[HEADER_LEN..],
                 aad: &data[..HEADER_LEN],
