@@ -1329,6 +1329,7 @@ func main() {
 		bindTokenRoutes(
 			app,
 			cliToken,
+			revealToken,
 			func(p string, h func(*core.RequestEvent) error) { e.Router.GET(p, h) },
 			func(p string, h func(*core.RequestEvent) error) { e.Router.POST(p, h) },
 			func(p string, h func(*core.RequestEvent) error) { e.Router.DELETE(p, h) },

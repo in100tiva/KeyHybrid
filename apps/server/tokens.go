@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
@@ -36,6 +37,13 @@ var validTokenScopes = map[string]bool{
 	"write":  true,
 }
 
+// Escopo reveal só é criado com o token de revelação: a comparação ignora caixa e espaços, como a validação.
+func temEscopoReveal(scopes []string) bool {
+	return slices.ContainsFunc(scopes, func(s string) bool {
+		return strings.EqualFold(strings.TrimSpace(s), "reveal")
+	})
+}
+
 // ServiceToken representa um token escopado persistido (apenas por hash) em service_tokens.
 type ServiceToken struct {
 	ID           string   `json:"id"`
@@ -47,6 +55,7 @@ type ServiceToken struct {
 	RevokedAt    string   `json:"revoked_at,omitempty"`
 	RateLimitRPM int      `json:"rate_limit_rpm"`
 	CreatedAt    string   `json:"created_at,omitempty"`
+	CreatedBy    string   `json:"created_by,omitempty"`
 }
 
 func (t *ServiceToken) HasScope(scope string) bool {
@@ -191,7 +200,8 @@ func vincularBootstrapServiceTokens(app core.App) {
 		if err := e.Next(); err != nil {
 			return err
 		}
-		if _, err := app.FindCollectionByNameOrId("service_tokens"); err != nil {
+		existente, err := app.FindCollectionByNameOrId("service_tokens")
+		if err != nil {
 			log.Println("[KeyHybrid] Criando coleção 'service_tokens'...")
 			col := core.NewBaseCollection("service_tokens")
 			col.Fields.Add(&core.TextField{Name: "name", Required: true})
@@ -203,13 +213,48 @@ func vincularBootstrapServiceTokens(app core.App) {
 			col.Fields.Add(&core.TextField{Name: "revoked_at"})
 			col.Fields.Add(&core.NumberField{Name: "rate_limit_rpm", OnlyInt: true})
 			col.Fields.Add(&core.TextField{Name: "created_at"})
+			col.Fields.Add(&core.TextField{Name: "created_by"})
 			col.AddIndex("idx_service_tokens_hash", true, "token_hash", "")
 			if err := app.Save(col); err != nil {
 				log.Printf("[KeyHybrid] Erro ao criar coleção service_tokens: %v\n", err)
 			}
+		} else if existente.Fields.GetByName("created_by") == nil {
+			existente.Fields.Add(&core.TextField{Name: "created_by"})
+			if err := app.Save(existente); err != nil {
+				return fmt.Errorf("service_tokens: falha ao migrar created_by: %w", err)
+			}
+		}
+		if _, err := revogarTokensRevealAntigos(app); err != nil {
+			return fmt.Errorf("revogar tokens reveal antigos: %w", err)
 		}
 		return nil
 	})
+}
+
+// Tokens com escopo reveal que não nasceram com o .reveal.token (created_by != local-reveal) são revogados.
+// Roda a cada boot: depois da primeira passada não sobra nenhum para revogar.
+func revogarTokensRevealAntigos(app core.App) (int, error) {
+	recs, err := app.FindAllRecords("service_tokens")
+	if err != nil {
+		return 0, err
+	}
+	revogados := 0
+	agora := time.Now().UTC().Format(time.RFC3339)
+	for _, rec := range recs {
+		if strings.TrimSpace(rec.GetString("revoked_at")) != "" || rec.GetString("created_by") == "local-reveal" {
+			continue
+		}
+		if !temEscopoReveal(getRecordStringSlice(rec, "scopes")) {
+			continue
+		}
+		rec.Set("revoked_at", agora)
+		if err := app.Save(rec); err != nil {
+			return revogados, err
+		}
+		log.Printf("[KeyHybrid] AVISO: token escopado %s (%q, criado em %s) com escopo reveal revogado: nasceu sem o token de revelação; recrie com kh token create --scopes reveal na máquina do gateway (token de revelação pelo stdin)\n", rec.Id, rec.GetString("name"), rec.GetString("created_at"))
+		revogados++
+	}
+	return revogados, nil
 }
 
 func getRecordStringSlice(rec *core.Record, field string) []string {
@@ -235,6 +280,7 @@ func recordToServiceToken(rec *core.Record) *ServiceToken {
 		RevokedAt:    rec.GetString("revoked_at"),
 		RateLimitRPM: int(rec.GetFloat("rate_limit_rpm")),
 		CreatedAt:    rec.GetString("created_at"),
+		CreatedBy:    rec.GetString("created_by"),
 	}
 }
 
@@ -356,7 +402,7 @@ func validateTokenCreateRequest(req *tokenCreateRequest) error {
 	return nil
 }
 
-func bindTokenRoutes(app core.App, cliToken string, regGET func(string, func(*core.RequestEvent) error), regPOST func(string, func(*core.RequestEvent) error), regDELETE func(string, func(*core.RequestEvent) error)) {
+func bindTokenRoutes(app core.App, cliToken, revealToken string, regGET func(string, func(*core.RequestEvent) error), regPOST func(string, func(*core.RequestEvent) error), regDELETE func(string, func(*core.RequestEvent) error)) {
 	regGET("/api/keyhybrid/tokens", func(evt *core.RequestEvent) error {
 		if !tokenValid(evt.Request, cliToken) {
 			recordAudit(app, evt, "anonymous", "", "tokens.list", "", "", http.StatusUnauthorized)
@@ -383,6 +429,15 @@ func bindTokenRoutes(app core.App, cliToken string, regGET func(string, func(*co
 		var req tokenCreateRequest
 		if err := evt.BindBody(&req); err != nil {
 			return evt.BadRequestError("JSON inválido", err)
+		}
+		// Trava antes da validação: escopo reveal exige o .reveal.token no cabeçalho próprio
+		actor := "local-cli"
+		if temEscopoReveal(req.Scopes) {
+			if !revealTokenValid(evt.Request, revealToken) || evt.Request.Header.Get("Origin") != "" {
+				recordAudit(app, evt, "local-cli", "", "tokens.create", "", "", http.StatusForbidden)
+				return evt.ForbiddenError("O escopo reveal exige também o token de revelação (X-KeyHybrid-Reveal-Token)", nil)
+			}
+			actor = "local-reveal"
 		}
 		if err := validateTokenCreateRequest(&req); err != nil {
 			return evt.BadRequestError(err.Error(), nil)
@@ -412,12 +467,13 @@ func bindTokenRoutes(app core.App, cliToken string, regGET func(string, func(*co
 		rec.Set("revoked_at", "")
 		rec.Set("rate_limit_rpm", req.RateLimitRPM)
 		rec.Set("created_at", now)
+		rec.Set("created_by", actor)
 
 		if err := app.Save(rec); err != nil {
 			return evt.InternalServerError("Erro ao salvar token de serviço", err)
 		}
 
-		recordAudit(app, evt, "local-cli", id, "tokens.create", strings.Join(req.Namespaces, ","), req.Name, http.StatusCreated)
+		recordAudit(app, evt, actor, id, "tokens.create", strings.Join(req.Namespaces, ","), req.Name, http.StatusCreated)
 		evt.Response.Header().Set("Cache-Control", "no-store")
 		return evt.JSON(http.StatusCreated, map[string]any{
 			"id":             id,
@@ -486,6 +542,7 @@ func usoToken(motivo string) int {
 	}
 	fmt.Fprintln(os.Stderr, "uso:")
 	fmt.Fprintln(os.Stderr, "  kh token create --name NOME --scopes s1,s2 [--namespaces ns1,ns2] [--aliases a1,a2] [--rpm N] [--expires-at RFC3339] [--json]")
+	fmt.Fprintln(os.Stderr, "    com escopo reveal, a 1ª linha do stdin é o token de revelação (ex.: kh token create ... < arquivo)")
 	fmt.Fprintln(os.Stderr, "  kh token list [--json]")
 	fmt.Fprintln(os.Stderr, "  kh token revoke <id> [--json]")
 	return 2
@@ -571,9 +628,10 @@ func tokenCreateCmd(args []string, out io.Writer) int {
 		return usoToken("--name e --scopes são obrigatórios")
 	}
 
+	scopes := splitCSVAllowEmpty(scopesRaw)
 	payload := map[string]any{
 		"name":           name,
-		"scopes":         splitCSVAllowEmpty(scopesRaw),
+		"scopes":         scopes,
 		"rate_limit_rpm": rpm,
 	}
 	if hasNamespaces {
@@ -584,6 +642,21 @@ func tokenCreateCmd(args []string, out io.Writer) int {
 	}
 	if expiresAt != "" {
 		payload["expires_at"] = expiresAt
+	}
+
+	// Escopo reveal: o token de revelação vem na 1ª linha do stdin; sem ele, falha antes do gateway
+	revealTok := ""
+	if temEscopoReveal(scopes) {
+		if isTerminal(os.Stdin) {
+			fmt.Fprintln(os.Stderr, "kh token create: o escopo reveal lê o token de revelação do stdin; use pipe ou redirecionamento")
+			return 1
+		}
+		linha, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+		revealTok = strings.TrimSpace(linha)
+		if revealTok == "" {
+			fmt.Fprintln(os.Stderr, "kh token create: o escopo reveal exige o token de revelação na 1ª linha do stdin; só o dono, na máquina do gateway")
+			return 1
+		}
 	}
 
 	gw, token, code := gatewayAndToken("kh token")
@@ -598,6 +671,9 @@ func tokenCreateCmd(args []string, out io.Writer) int {
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-KeyHybrid-Token", token)
+	if revealTok != "" {
+		req.Header.Set("X-KeyHybrid-Reveal-Token", revealTok)
+	}
 	resp, err := khClientForGateway(gw).Do(req)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "kh token: KeyHybrid não está respondendo em", gw)

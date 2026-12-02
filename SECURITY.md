@@ -137,10 +137,12 @@ O gateway grava dois tokens aleatórios (32 bytes em hex, `0600`) em `~/.keyhybr
 
 | Arquivo | Quem usa | O que libera |
 | --- | --- | --- |
-| `.cli.token` | agentes e scripts, no cabeçalho `X-KeyHybrid-Token` | `/proxy/<alias>`, `/v1` e as rotas de cadastro. Nunca devolve segredo em claro. |
-| `.reveal.token` | só o `kh run` (cabeçalho `X-KeyHybrid-Reveal-Token`) e o app desktop (1ª linha do stdin do `vault-dump`/`vault-apply`) | `POST /api/keyhybrid/reveal`, `vault-dump` e `vault-apply`, que entregam ou gravam segredo em claro. |
+| `.cli.token` | agentes e scripts, no cabeçalho `X-KeyHybrid-Token` | `/proxy/<alias>`, `/v1`, as rotas de cadastro e a criação de tokens escopados sem `reveal`. Nunca devolve segredo em claro. |
+| `.reveal.token` | só o `kh run` (cabeçalho `X-KeyHybrid-Reveal-Token`), o app desktop (1ª linha do stdin do `vault-dump`/`vault-apply`) e o `kh token create --scopes reveal` (1ª linha do stdin) | `POST /api/keyhybrid/reveal`, `vault-dump` e `vault-apply`, que entregam ou gravam segredo em claro; e, junto com o `.cli.token`, a criação de token escopado com `reveal`. |
 
 O `/reveal` recusa o `.cli.token` com `401` e continua recusando qualquer requisição com `Origin`. A comparação é em tempo constante nos dois casos.
+
+O `POST /api/keyhybrid/tokens` com escopo `reveal` (sem diferença de caixa ou espaço) exige os dois tokens: o `.cli.token` e o `.reveal.token` no cabeçalho `X-KeyHybrid-Reveal-Token`. Só com o `.cli.token`, ou vinda de navegador (`Origin`), a resposta é `403` e nada é gravado. Tokens `reveal` criados antes dessa trava são revogados uma vez, na primeira abertura do cofre por esta versão (subida do gateway, ou backup e restauração pelo app, inclusive a prévia), com aviso no stderr desse processo; confira com `kh token list`. Para voltar a usar a integração, recrie o token com `kh token create --scopes reveal`, passando o token de revelação na 1ª linha do stdin, na máquina do gateway.
 
 **Limite honesto:** dois processos do mesmo usuário não se separam por completo. Um processo que consiga ler `~/.keyhybrid/.reveal.token` (ou o `pb_data` e a chave mestra) ainda tira o cofre. A separação protege contra o uso do token que a documentação manda o agente usar no proxy e contra comandos óbvios (`vault-dump | cat`, `curl /reveal` com o `.cli.token`), por exemplo de um agente enganado por prompt injection. Agentes devem receber só o `.cli.token`, nunca o `.reveal.token`.
 

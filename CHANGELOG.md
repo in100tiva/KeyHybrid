@@ -16,6 +16,16 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o 
 - **Teto do `/proxy`**: de 120 s para 5 min por chamada, igual ao `/v1`; o teto antigo cortava respostas longas em streaming.
 - **Licença**: o projeto passa de MIT para [Apache-2.0](LICENSE), que soma ao MIT a concessão explícita de patentes e a proteção de marca. As versões já publicadas (até a 0.2.0) continuam sob MIT.
 
+### Segurança
+
+- **Token escopado com `reveal`:**
+  - o `POST /api/keyhybrid/tokens` passa a exigir também o token de revelação quando os escopos incluem `reveal`; só com o `.cli.token`, a resposta é `403` e nada é gravado;
+  - o `kh token create` com escopo `reveal` lê o token de revelação na 1ª linha do stdin e manda os dois cabeçalhos; sem ele, sai com código 1 antes de falar com o gateway. A trava só vale depois que o gateway reinicia com esta versão;
+  - `service_tokens` ganha `created_by` (`local-cli` ou `local-reveal`).
+- **Revogação dos tokens `reveal` antigos:**
+  - na primeira abertura do cofre por esta versão (subida do gateway, ou backup e restauração pelo app, inclusive a prévia), todo token escopado com `reveal` criado antes dela é revogado uma vez, com aviso no stderr do processo que abriu o cofre (id, nome e data); confira com `kh token list` (STATUS revogado);
+  - quem usava um (por exemplo, a integração do Cais) precisa recriá-lo com `kh token create --scopes reveal ...`, passando o token de revelação na 1ª linha do stdin, na máquina do gateway, e trocar o token no serviço.
+
 ## [0.2.0] - 2026-11-27
 
 ### Adicionado

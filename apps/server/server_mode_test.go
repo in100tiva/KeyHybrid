@@ -50,6 +50,7 @@ func fullTestServer(t *testing.T, app core.App, cfg ServerConfig, broker *secret
 	bindTokenRoutes(
 		app,
 		cliTok,
+		revTok,
 		func(p string, h func(*core.RequestEvent) error) { r.GET(p, h) },
 		func(p string, h func(*core.RequestEvent) error) { r.POST(p, h) },
 		func(p string, h func(*core.RequestEvent) error) { r.DELETE(p, h) },
@@ -90,12 +91,16 @@ func chamarLocal(t *testing.T, mux http.Handler, method, path, body string, hdr 
 	return rec
 }
 
-func criarTokenViaAPI(t *testing.T, mux http.Handler, cliTok string, payload map[string]any) (id string, token string) {
+// criarTokenViaAPI cria um token pelo POST; extras (ex.: X-KeyHybrid-Reveal-Token) entram nos cabeçalhos.
+func criarTokenViaAPI(t *testing.T, mux http.Handler, cliTok string, payload map[string]any, extras ...map[string]string) (id string, token string) {
 	t.Helper()
-	b, _ := json.Marshal(payload)
-	res := chamarLocal(t, mux, http.MethodPost, "/api/keyhybrid/tokens", string(b), map[string]string{
-		"X-KeyHybrid-Token": cliTok,
-	})
+	hdr := map[string]string{"X-KeyHybrid-Token": cliTok}
+	for _, e := range extras {
+		for k, v := range e {
+			hdr[k] = v
+		}
+	}
+	res := criarTokenBruto(t, mux, payload, hdr)
 	if res.Code != http.StatusCreated {
 		t.Fatalf("POST /tokens = %d: %s", res.Code, res.Body.String())
 	}
@@ -507,7 +512,7 @@ func TestScopedTokenLifecyclePersistenceAndRateLimit(t *testing.T) {
 func TestCLITokenSubcommands(t *testing.T) {
 	home := t.TempDir()
 	app := abrirVaultEm(t, home)
-	mux, cliTok, _ := fullTestServer(t, app, ServerConfig{}, newSecretBroker())
+	mux, cliTok, revTok := fullTestServer(t, app, ServerConfig{}, newSecretBroker())
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
@@ -517,16 +522,32 @@ func TestCLITokenSubcommands(t *testing.T) {
 	_ = os.MkdirAll(filepath.Join(home, ".keyhybrid"), 0700)
 	_ = os.WriteFile(cliTokenPath(), []byte(cliTok), 0600)
 
-	var createOut bytes.Buffer
-	if code := tokenCmd([]string{"create", "--name", "cli-test", "--scopes", "list,reveal", "--namespaces", "app/prod", "--aliases", "DB_URL", "--rpm", "60", "--json"}, &createOut); code != 0 {
+	// Escopo reveal sem o token de revelação no stdin: falha antes do gateway e não cria nada
+	tokenComEntrada := func(args []string, entrada string) (int, string) {
+		return rodarCmd(t, func(a []string) int { return tokenCmd(a, os.Stdout) }, args, entrada)
+	}
+	if code, _ := tokenComEntrada([]string{"create", "--name", "sem-revelacao", "--scopes", "list,reveal", "--namespaces", "app/prod", "--aliases", "DB_URL", "--rpm", "60"}, ""); code != 1 {
+		t.Fatalf("kh token create reveal sem stdin: code=%d, want 1", code)
+	}
+	if n := contarCriacoes(t, app)["403 local-cli"]; n != 0 {
+		t.Fatalf("tentativa sem token de revelação chegou ao gateway: %d audit tokens.create 403", n)
+	}
+	var listaAntes bytes.Buffer
+	if code := tokenCmd([]string{"list"}, &listaAntes); code != 0 || strings.Contains(listaAntes.String(), "sem-revelacao") {
+		t.Fatalf("token reveal criado sem o token de revelação: code=%d out=%s", code, listaAntes.String())
+	}
+
+	// Com o token de revelação na 1ª linha do stdin, o escopo reveal é criado
+	code, createOut := tokenComEntrada([]string{"create", "--name", "cli-test", "--scopes", "list,reveal", "--namespaces", "app/prod", "--aliases", "DB_URL", "--rpm", "60", "--json"}, revTok+"\n")
+	if code != 0 {
 		t.Fatalf("kh token create falhou com code=%d", code)
 	}
 	var created struct {
 		ID    string `json:"id"`
 		Token string `json:"token"`
 	}
-	if err := json.Unmarshal(createOut.Bytes(), &created); err != nil || !strings.HasPrefix(created.Token, "kh_st_") {
-		t.Fatalf("saída JSON create inválida: %q (%v)", createOut.String(), err)
+	if err := json.Unmarshal([]byte(createOut), &created); err != nil || !strings.HasPrefix(created.Token, "kh_st_") {
+		t.Fatalf("saída JSON create inválida: %q (%v)", createOut, err)
 	}
 
 	var listOut bytes.Buffer
@@ -542,7 +563,7 @@ func TestCLITokenSubcommands(t *testing.T) {
 
 func TestKindSecretNamespaceVersionAndRevealETag(t *testing.T) {
 	app := abrirVaultEm(t, t.TempDir())
-	mux, cliTok, _ := fullTestServer(t, app, ServerConfig{}, newSecretBroker())
+	mux, cliTok, revTok := fullTestServer(t, app, ServerConfig{}, newSecretBroker())
 
 	// 1. Criar kind="secret" sem base_url em dois namespaces diferentes com o mesmo alias
 	for _, tc := range []struct {
@@ -600,7 +621,7 @@ func TestKindSecretNamespaceVersionAndRevealETag(t *testing.T) {
 		"scopes":     []string{"reveal"},
 		"namespaces": []string{"cais/prod"},
 		"aliases":    []string{"DATABASE_URL"},
-	})
+	}, map[string]string{"X-KeyHybrid-Reveal-Token": revTok})
 	// Tentar revelar outro namespace dá 403
 	res403 := chamarLocal(t, mux, http.MethodPost, "/api/keyhybrid/reveal",
 		`{"namespace":"cais/staging","aliases":["DATABASE_URL"]}`,
@@ -883,13 +904,13 @@ func TestAuditEventsAndSSESecretUpdated(t *testing.T) {
 	app := abrirVaultEm(t, t.TempDir())
 	broker := newSecretBroker()
 	broker.pingInterval = 50 * time.Millisecond
-	mux, cliTok, _ := fullTestServer(t, app, ServerConfig{RequireScopedTokens: true}, broker)
+	mux, cliTok, revTok := fullTestServer(t, app, ServerConfig{RequireScopedTokens: true}, broker)
 
 	_, tokProd := criarTokenViaAPI(t, mux, cliTok, map[string]any{
 		"name":       "cais-prod-sse",
 		"scopes":     []string{"list", "reveal"},
 		"namespaces": []string{"app-a/prod"},
-	})
+	}, map[string]string{"X-KeyHybrid-Reveal-Token": revTok})
 
 	// Abre stream SSE em goroutine com cancelamento limpo
 	ctx, cancel := context.WithCancel(context.Background())
