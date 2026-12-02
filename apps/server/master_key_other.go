@@ -32,6 +32,7 @@ import (
 // .master.key.wrapped guarda só este marcador, sem nada secreto (#40).
 // Em ambiente headless sem Secret Service, pode ser selada por KEK externa
 // ($CREDENTIALS_DIRECTORY/master.key ou KEYHYBRID_KEK_FD) com o prefixo marcadorKEK.
+// Com KEYHYBRID_REQUIRE_KEK=1 (serviço de sistema), a chave mestra só existe selada por KEK externa.
 // O arquivo continua existindo para a regra da #41 (sem arquivo + data.db = recusa).
 var (
 	marcadorChaveiro = []byte("keyhybrid:secret-service:v1\n")
@@ -39,6 +40,9 @@ var (
 )
 
 const servicoChaveiro = "KeyHybrid"
+
+// Remédio citado quando KEYHYBRID_REQUIRE_KEK=1 e não há KEK
+const remedioKEK = "configure LoadCredentialEncrypted=master.key:/etc/credstore.encrypted/keyhybrid-master.key na unit ou KEYHYBRID_KEK_FD"
 
 // Ponto de troca dos testes: o TestMain põe um chaveiro em memória e nenhum teste fala com o real
 var (
@@ -169,10 +173,27 @@ func abrirComKEK(kek, wrapped []byte) ([]byte, error) {
 	return gcm.Open(nil, nonce, ct, []byte("keyhybrid:kek:v1"))
 }
 
+// KEYHYBRID_REQUIRE_KEK aceita 1/0 e as formas usuais; qualquer outro valor falha alto (não vira 0 em silêncio)
+func lerExigeKEK() (bool, error) {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv("KEYHYBRID_REQUIRE_KEK")))
+	switch v {
+	case "", "0", "false", "no", "off":
+		return false, nil
+	case "1", "true", "yes", "on":
+		return true, nil
+	}
+	return false, fmt.Errorf("KEYHYBRID_REQUIRE_KEK=%q não reconhecido: use 1 para exigir a KEK ou deixe a variável vazia", os.Getenv("KEYHYBRID_REQUIRE_KEK"))
+}
+
 // Chave nova (ou a .master.key antiga): no chaveiro, ou selada por KEK headless
 // ($CREDENTIALS_DIRECTORY/master.key / KEYHYBRID_KEK_FD), ou em claro como fallback com aviso.
+// Com KEYHYBRID_REQUIRE_KEK=1 nunca consulta o chaveiro nem grava em claro: sem KEK, erro.
 func selarChave(dir string, key []byte) ([]byte, error) {
-	if !chaveiroExiste() {
+	exigeKEK, err := lerExigeKEK()
+	if err != nil {
+		return nil, err
+	}
+	if exigeKEK || !chaveiroExiste() {
 		kek, fonte, ok, err := lerKEKExterna()
 		if err != nil {
 			return nil, err
@@ -186,6 +207,9 @@ func selarChave(dir string, key []byte) ([]byte, error) {
 			log.Printf("[KeyHybrid] chave mestra selada via KEK headless (%s) em %s", fonte, filepath.Join(dir, ".master.key.wrapped"))
 			return sealed, nil
 		}
+		if exigeKEK {
+			return nil, errors.New("KEYHYBRID_REQUIRE_KEK=1 e nenhuma KEK disponível; " + remedioKEK + "; a chave mestra não vai para o chaveiro nem fica em claro")
+		}
 		log.Printf("[KeyHybrid] AVISO: sem Secret Service nesta sessão (sem D-Bus, ex. container): a chave mestra fica EM CLARO em %s", filepath.Join(dir, ".master.key.wrapped"))
 		return bytes.Clone(key), nil
 	}
@@ -198,10 +222,18 @@ func selarChave(dir string, key []byte) ([]byte, error) {
 // Marcador: lê do chaveiro, esperando ele destravar; nunca cria chave nova nem volta para arquivo.
 // Envelope KEK: decifra usando $CREDENTIALS_DIRECTORY/master.key ou KEYHYBRID_KEK_FD.
 // 32 bytes crus: arquivo legado, que é migrado para o chaveiro ou KEK externa quando disponível.
+// Com KEYHYBRID_REQUIRE_KEK=1 o marcador do chaveiro é recusado e o claro só segue selado pela KEK.
 func abrirChaveSelada(dir string, data []byte) ([]byte, error) {
 	caminho := filepath.Join(dir, ".master.key.wrapped")
+	exigeKEK, err := lerExigeKEK()
+	if err != nil {
+		return nil, err
+	}
 	switch {
 	case bytes.Equal(data, marcadorChaveiro):
+		if exigeKEK {
+			return nil, errors.New("KEYHYBRID_REQUIRE_KEK=1, mas a chave mestra deste cofre está no chaveiro da sessão do usuário, que o serviço de sistema não usa; leve as chaves para o cofre do serviço pelo backup .khvault")
+		}
 		var k []byte
 		err := tentarChaveiro("ler a chave mestra", func() error {
 			var e error
@@ -218,6 +250,9 @@ func abrirChaveSelada(dir string, data []byte) ([]byte, error) {
 			return nil, fmt.Errorf("falha ao ler KEK externa: %w", err)
 		}
 		if !ok {
+			if exigeKEK {
+				return nil, fmt.Errorf("KEYHYBRID_REQUIRE_KEK=1 e a chave mestra está selada por KEK, mas nenhuma KEK está disponível; %s", remedioKEK)
+			}
 			return nil, errors.New("a chave mestra está selada por KEK externa, mas nem $CREDENTIALS_DIRECTORY/master.key nem KEYHYBRID_KEK_FD estão disponíveis")
 		}
 		defer clear(kek)
@@ -226,6 +261,25 @@ func abrirChaveSelada(dir string, data []byte) ([]byte, error) {
 			return nil, fmt.Errorf("falha ao decifrar chave mestra com a KEK externa: %w", err)
 		}
 		return k, nil
+	case len(data) == 32 && exigeKEK:
+		// Em claro só segue depois de selada pela KEK e gravada; qualquer falha recusa e deixa o arquivo como está
+		kek, fonte, ok, err := lerKEKExterna()
+		if err != nil {
+			return nil, fmt.Errorf("falha ao ler KEK externa: %w", err)
+		}
+		if !ok {
+			return nil, fmt.Errorf("KEYHYBRID_REQUIRE_KEK=1 e a chave mestra está em claro em %s, sem KEK para selar; %s", caminho, remedioKEK)
+		}
+		defer clear(kek)
+		sealed, err := selarComKEK(kek, data)
+		if err == nil {
+			err = gravarAtomico(caminho, sealed)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("KEYHYBRID_REQUIRE_KEK=1: a chave mestra em claro de %s não foi selada pela KEK (%s): %w", caminho, fonte, err)
+		}
+		log.Printf("[KeyHybrid] chave mestra migrada de texto claro para KEK headless (%s) em %s", fonte, caminho)
+		return bytes.Clone(data), nil
 	case len(data) == 32:
 		k := bytes.Clone(data)
 		if chaveiroExiste() {
