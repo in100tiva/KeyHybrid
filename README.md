@@ -13,11 +13,21 @@
 ![Tauri](https://img.shields.io/badge/Tauri-v2-24C8DB?style=flat-square&logo=tauri&logoColor=white)
 ![SvelteKit](https://img.shields.io/badge/SvelteKit-3-FF3E00?style=flat-square&logo=svelte&logoColor=white)
 
+<p align="center">
+  <img src="docs/preview.png" alt="KeyHybrid: tela de PIN, o cofre com as chaves e o card do token virtual" width="100%">
+</p>
+
 > **Em 30 segundos:** um cofre local que guarda as chaves reais dos provedores de IA e expõe um gateway compatível com a API da OpenAI em `http://127.0.0.1:8090/v1`. Seus agentes usam tokens virtuais (`kh-openrouter`); a chave real nunca entra em `.env`, histórico de shell ou código.
 
 O **KeyHybrid** é um cofre desktop para chaves de API de IA (**OpenRouter, Google Gemini, Anthropic**) combinado com um **reverse proxy local zero-knowledge**, construído em **Tauri v2 (Rust)**, **SvelteKit 3 (Svelte 5)** e **Go (PocketBase)**.
 
 Em vez de espalhar chaves reais (`sk-or-v1-...`, `AIza...`, `sk-ant-...`) por arquivos `.env`, scripts ou agentes autônomos, você armazena a chave **uma única vez** no cofre criptografado e usa apenas tokens virtuais (`Bearer kh-openrouter`).
+
+## Telas
+
+| Cofre trancado | Suas chaves | Token virtual |
+| :---: | :---: | :---: |
+| <img src="docs/screenshots/pin.png" alt="Tela de PIN de 6 dígitos que tranca o cofre" width="240"> | <img src="docs/screenshots/cofre.png" alt="Lista de chaves com o alias ativo, a URL do gateway e o comando pronto para copiar" width="240"> | <img src="docs/screenshots/token.png" alt="Card do token virtual kh-openrouter, com a chave real mascarada" width="240"> |
 
 ## Por que existe
 

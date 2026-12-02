@@ -12,6 +12,8 @@ Seus agentes, scripts e IDE falam com `http://127.0.0.1:8090/v1` usando um token
 [![License: MIT](https://img.shields.io/badge/license-MIT-3DA639?style=flat-square)](https://github.com/in100tiva/KeyHybrid/blob/main/LICENSE)
 [![Container](https://img.shields.io/badge/ghcr.io-keyhybrid-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/in100tiva/KeyHybrid/pkgs/container/keyhybrid)
 
+![KeyHybrid: tela de PIN, o cofre com as chaves e o card do token virtual](preview.png)
+
 ## Comece aqui
 
 | Documento | Para quê |
