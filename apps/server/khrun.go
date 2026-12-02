@@ -2,10 +2,14 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -16,16 +20,25 @@ import (
 
 const khDefaultGateway = "http://127.0.0.1:8090"
 
-// kh run -e NOME=alias [-e ...] -- comando: entrega segredos no ambiente do filho, sem imprimi-los
+// kh run [-n namespace] -e NOME=alias [-e ...] -- comando: entrega segredos no ambiente do filho, sem imprimi-los
 func runCmd(args []string) int {
 	var pairs []string
 	var fdAliases []string
+	var namespace string
 	sep := false
 	i := 0
 	for ; i < len(args) && !sep; i++ {
 		switch a := args[i]; {
 		case a == "--":
 			sep = true
+		case a == "-n" || a == "--namespace":
+			if i+1 >= len(args) {
+				return usoRun("falta valor para " + a)
+			}
+			i++
+			namespace = args[i]
+		case strings.HasPrefix(a, "--namespace="):
+			namespace = strings.TrimPrefix(a, "--namespace=")
 		case a == "-e" || a == "--env":
 			if i+1 >= len(args) {
 				return usoRun("falta valor para " + a)
@@ -50,6 +63,14 @@ func runCmd(args []string) int {
 		return usoRun("falta -- antes do comando")
 	}
 	cmdArgs := args[i:]
+
+	if namespace != "" {
+		norm, err := validateNamespace(namespace)
+		if err != nil {
+			return usoRun(err.Error())
+		}
+		namespace = norm
+	}
 
 	envNames := map[string]string{}
 	var aliases []string
@@ -79,12 +100,12 @@ func runCmd(args []string) int {
 		}
 	}
 
-	// O /reveal só aceita o token de revelação (#44); o .cli.token fica para o kh list e o proxy
+	// O /reveal só aceita o token de revelação (#44) ou scoped token (kh_st_*) com escopo reveal
 	gw, token, code := gatewayComToken("kh run", revealTokenPath(), "token de revelação", khReiniciaServico)
 	if code != 0 {
 		return code
 	}
-	secrets, code := revealSecrets(os.Stderr, gw, token, aliases)
+	secrets, code := revealSecretsNamespace(os.Stderr, gw, token, namespace, aliases)
 	if code != 0 {
 		return code
 	}
@@ -146,25 +167,68 @@ func runCmd(args []string) int {
 
 func usoRun(motivo string) int {
 	fmt.Fprintln(os.Stderr, "kh run:", motivo)
-	fmt.Fprintln(os.Stderr, "uso: kh run [-e NOME=alias]... -- comando [args]")
+	fmt.Fprintln(os.Stderr, "uso: kh run [-n namespace] [-e NOME=alias]... [--fd [NOME=]alias]... -- comando [args]")
 	return 2
 }
 
-// KH_GATEWAY (só http em loopback) e o token local do proxy, usados pelo kh list
+// KH_GATEWAY e o token local do proxy, usados pelo kh list e kh token
 func gatewayAndToken(cmd string) (string, string, int) {
 	return gatewayComToken(cmd, cliTokenPath(), "token local", khSobeServico)
 }
 
-// KH_GATEWAY e o token do arquivo path; ausente, a mensagem diz o próximo passo
+func tlsClientConfigured() bool {
+	return os.Getenv("KEYHYBRID_ALLOW_HTTPS") == "1" ||
+		os.Getenv("KEYHYBRID_TLS_CA") != "" ||
+		os.Getenv("KEYHYBRID_TLS_CERT") != "" ||
+		os.Getenv("KEYHYBRID_TLS_KEY") != "" ||
+		os.Getenv("KEYHYBRID_TLS_CLIENT_CA") != ""
+}
+
+// KH_GATEWAY e o token do arquivo path (ou KH_TOKEN/KEYHYBRID_TOKEN); recusa HTTP remoto sem TLS.
 func gatewayComToken(cmd, path, nome, proximo string) (string, string, int) {
-	gw := os.Getenv("KH_GATEWAY")
+	gw := strings.TrimSpace(os.Getenv("KH_GATEWAY"))
 	if gw == "" {
-		gw = khDefaultGateway
+		if sock := strings.TrimSpace(os.Getenv("KEYHYBRID_UNIX_SOCKET")); sock != "" {
+			gw = "unix://" + sock
+		} else {
+			gw = khDefaultGateway
+		}
 	}
 	gu, err := url.Parse(gw)
-	if err != nil || gu.Scheme != "http" || !hostAllowed(gu.Host) {
-		fmt.Fprintln(os.Stderr, cmd+": KH_GATEWAY precisa ser http em loopback")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, cmd+": KH_GATEWAY inválido")
 		return "", "", 2
+	}
+	switch strings.ToLower(gu.Scheme) {
+	case "http":
+		if !hostAllowed(gu.Host) {
+			fmt.Fprintln(os.Stderr, cmd+": KH_GATEWAY http:// só é permitido em loopback (use https:// com TLS ou unix://)")
+			return "", "", 2
+		}
+	case "https":
+		if gu.Hostname() == "" {
+			fmt.Fprintln(os.Stderr, cmd+": KH_GATEWAY https:// sem host")
+			return "", "", 2
+		}
+		if !tlsClientConfigured() {
+			fmt.Fprintln(os.Stderr, cmd+": KH_GATEWAY https:// requer KEYHYBRID_TLS_CA, KEYHYBRID_TLS_CERT/KEY ou KEYHYBRID_ALLOW_HTTPS=1")
+			return "", "", 2
+		}
+	case "unix":
+		if gu.Path == "" {
+			fmt.Fprintln(os.Stderr, cmd+": KH_GATEWAY unix:// precisa do caminho do socket")
+			return "", "", 2
+		}
+	default:
+		fmt.Fprintln(os.Stderr, cmd+": KH_GATEWAY precisa ser http em loopback, https (com TLS configurado) ou unix://")
+		return "", "", 2
+	}
+
+	if envTok := strings.TrimSpace(os.Getenv("KH_TOKEN")); envTok != "" {
+		return strings.TrimRight(gw, "/"), envTok, 0
+	}
+	if envTok := strings.TrimSpace(os.Getenv("KEYHYBRID_TOKEN")); envTok != "" {
+		return strings.TrimRight(gw, "/"), envTok, 0
 	}
 	tokBytes, err := os.ReadFile(path)
 	if err != nil {
@@ -175,10 +239,58 @@ func gatewayComToken(cmd, path, nome, proximo string) (string, string, int) {
 }
 
 func khClient() *http.Client {
+	return khClientForGateway(os.Getenv("KH_GATEWAY"))
+}
+
+func khClientForGateway(gw string) *http.Client {
+	tr := &http.Transport{
+		Proxy:               http.ProxyFromEnvironment,
+		MaxIdleConns:        10,
+		IdleConnTimeout:     30 * time.Second,
+		TLSHandshakeTimeout: 10 * time.Second,
+	}
+
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(gw)), "unix://") {
+		sockPath := strings.TrimPrefix(strings.TrimSpace(gw), "unix://")
+		tr.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "unix", sockPath)
+		}
+	}
+
+	caPath := strings.TrimSpace(os.Getenv("KEYHYBRID_TLS_CA"))
+	certPath := strings.TrimSpace(os.Getenv("KEYHYBRID_TLS_CERT"))
+	keyPath := strings.TrimSpace(os.Getenv("KEYHYBRID_TLS_KEY"))
+	if caPath != "" || (certPath != "" && keyPath != "") {
+		tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
+		if caPath != "" {
+			if pemData, err := os.ReadFile(caPath); err == nil {
+				pool := x509.NewCertPool()
+				if pool.AppendCertsFromPEM(pemData) {
+					tlsCfg.RootCAs = pool
+				}
+			}
+		}
+		if certPath != "" && keyPath != "" {
+			if cert, err := tls.LoadX509KeyPair(certPath, keyPath); err == nil {
+				tlsCfg.Certificates = []tls.Certificate{cert}
+			}
+		}
+		tr.TLSClientConfig = tlsCfg
+	}
+
 	return &http.Client{
+		Transport:     tr,
 		Timeout:       30 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
+}
+
+func khHTTPBaseURL(gw string) string {
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(gw)), "unix://") {
+		return "http://localhost"
+	}
+	return strings.TrimRight(gw, "/")
 }
 
 const khSobeServico = "Suba o serviço: systemctl --user start keyhybrid.service (ou abra o app KeyHybrid)."
@@ -186,17 +298,32 @@ const khSobeServico = "Suba o serviço: systemctl --user start keyhybrid.service
 // O .reveal.token nasce no boot (#44): um gateway de versão anterior já no ar precisa reiniciar
 const khReiniciaServico = "Reinicie o serviço: systemctl --user restart keyhybrid.service (ou reabra o app KeyHybrid)."
 
-// Chama o gateway local; o token de revelação vai no cabeçalho e nunca é impresso. Erros saem em w com o próximo passo.
+// Chama o gateway; o token de revelação vai no cabeçalho e nunca é impresso. Erros saem em w com o próximo passo.
 func revealSecrets(w io.Writer, gw, token string, aliases []string) (map[string]string, int) {
-	body, _ := json.Marshal(map[string][]string{"aliases": aliases})
-	req, err := http.NewRequest(http.MethodPost, gw+"/api/keyhybrid/reveal", bytes.NewReader(body))
+	return revealSecretsNamespace(w, gw, token, "", aliases)
+}
+
+func revealSecretsNamespace(w io.Writer, gw, token, namespace string, aliases []string) (map[string]string, int) {
+	payload := map[string]any{"aliases": aliases}
+	if namespace != "" {
+		payload["namespace"] = namespace
+	}
+	body, _ := json.Marshal(payload)
+	client := khClientForGateway(gw)
+	baseURL := khHTTPBaseURL(gw)
+
+	req, err := http.NewRequest(http.MethodPost, baseURL+"/api/keyhybrid/reveal", bytes.NewReader(body))
 	if err != nil {
 		fmt.Fprintln(w, "kh run: gateway inválido")
 		return nil, 2
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-KeyHybrid-Reveal-Token", token)
-	resp, err := khClient().Do(req)
+	if strings.HasPrefix(token, scopedTokenPrefix) {
+		req.Header.Set("X-KeyHybrid-Token", token)
+	} else {
+		req.Header.Set("X-KeyHybrid-Reveal-Token", token)
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		fmt.Fprintf(w, "kh run: KeyHybrid não está respondendo em %s. %s\n", gw, khSobeServico)
 		return nil, 1
@@ -221,7 +348,7 @@ func revealSecrets(w io.Writer, gw, token string, aliases []string) (map[string]
 		_ = json.Unmarshal(raw, &out)
 		fmt.Fprintln(w, "kh run: alias não cadastrado:", strings.Join(out.Missing, ", "))
 		// nil = listagem falhou (não afirma nada); vazio = cofre sem alias
-		if cad := listAliases(khClient(), gw); len(cad) > 0 {
+		if cad := listAliases(client, baseURL); len(cad) > 0 {
 			fmt.Fprintln(w, "  cadastrados:", strings.Join(cad, ", "))
 		} else if cad != nil {
 			fmt.Fprintln(w, "  nenhum alias cadastrado")

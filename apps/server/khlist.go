@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
+	"strings"
 	"text/tabwriter"
 )
 
@@ -15,30 +17,51 @@ type khListItem struct {
 	Kind         string `json:"kind"`
 	Provider     string `json:"provider"`
 	DefaultModel string `json:"default_model"`
+	Namespace    string `json:"namespace,omitempty"`
 }
 
-// kh list [--json]: aliases do cofre pelo GET /api/keyhybrid/keys com o token local
+// kh list [--json] [-n|--namespace ns]: aliases do cofre pelo GET /api/keyhybrid/keys
 func listCmd(args []string, out io.Writer) int {
 	asJSON := false
-	for _, a := range args {
-		if a != "--json" {
+	hasNS := false
+	namespace := ""
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--json":
+			asJSON = true
+		case a == "-n" || a == "--namespace":
+			if i+1 >= len(args) {
+				fmt.Fprintln(os.Stderr, "kh list: falta valor para", a)
+				return 2
+			}
+			i++
+			namespace = args[i]
+			hasNS = true
+		case strings.HasPrefix(a, "--namespace="):
+			namespace = strings.TrimPrefix(a, "--namespace=")
+			hasNS = true
+		default:
 			fmt.Fprintln(os.Stderr, "kh list: opção desconhecida:", a)
-			fmt.Fprintln(os.Stderr, "uso: kh list [--json]")
+			fmt.Fprintln(os.Stderr, "uso: kh list [--json] [-n|--namespace ns]")
 			return 2
 		}
-		asJSON = true
 	}
 	gw, token, code := gatewayAndToken("kh list")
 	if code != 0 {
 		return code
 	}
-	req, err := http.NewRequest(http.MethodGet, gw+"/api/keyhybrid/keys", nil)
+	endpoint := khHTTPBaseURL(gw) + "/api/keyhybrid/keys"
+	if hasNS {
+		endpoint += "?namespace=" + url.QueryEscape(namespace)
+	}
+	req, err := http.NewRequest(http.MethodGet, endpoint, nil)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "kh list: gateway inválido")
 		return 2
 	}
 	req.Header.Set("X-KeyHybrid-Token", token)
-	resp, err := khClient().Do(req)
+	resp, err := khClientForGateway(gw).Do(req)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "kh list: KeyHybrid não está respondendo em", gw)
 		return 1
@@ -61,14 +84,36 @@ func listCmd(args []string, out io.Writer) int {
 		_ = enc.Encode(items)
 		return 0
 	}
+	hasAnyNS := false
+	for _, it := range items {
+		if it.Namespace != "" {
+			hasAnyNS = true
+			break
+		}
+	}
 	tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "ALIAS\tTIPO\tPROVEDOR\tMODELO PADRÃO")
+	if hasAnyNS {
+		fmt.Fprintln(tw, "NAMESPACE\tALIAS\tTIPO\tPROVEDOR\tMODELO PADRÃO")
+	} else {
+		fmt.Fprintln(tw, "ALIAS\tTIPO\tPROVEDOR\tMODELO PADRÃO")
+	}
 	for _, it := range items {
 		tipo, modelo := "IA", it.DefaultModel
-		if it.Kind == "service" {
+		switch it.Kind {
+		case "service":
 			tipo, modelo = "serviço", "—"
+		case "secret":
+			tipo, modelo = "segredo", "—"
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", it.Alias, tipo, it.Provider, modelo)
+		if hasAnyNS {
+			ns := it.Namespace
+			if ns == "" {
+				ns = "-"
+			}
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", ns, it.Alias, tipo, it.Provider, modelo)
+		} else {
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", it.Alias, tipo, it.Provider, modelo)
+		}
 	}
 	_ = tw.Flush()
 	return 0

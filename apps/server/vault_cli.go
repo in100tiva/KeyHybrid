@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"ganigeorgiev.com/pocketbase/pocketbase"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -22,7 +23,7 @@ const (
 	vaultMaxInput = 16 << 20
 )
 
-// Contrato fixo com o Rust (backup.rs): não mudar nomes nem ordem dos campos
+// Contrato fixo com o Rust (backup.rs): não mudar nomes nem ordem dos campos obrigatórios
 type vaultDoc struct {
 	Format  string       `json:"format"`
 	Version int          `json:"version"`
@@ -30,15 +31,18 @@ type vaultDoc struct {
 }
 
 type vaultEntry struct {
-	Alias        string `json:"alias"`
-	Provider     string `json:"provider"`
-	Kind         string `json:"kind"`
-	Secret       string `json:"secret"`
-	BaseURL      string `json:"base_url"`
-	DefaultModel string `json:"default_model"`
-	Active       bool   `json:"active"`
-	AuthHeader   string `json:"auth_header"`
-	AuthPrefix   string `json:"auth_prefix"`
+	Alias        string            `json:"alias"`
+	Provider     string            `json:"provider"`
+	Kind         string            `json:"kind"`
+	Secret       string            `json:"secret"`
+	BaseURL      string            `json:"base_url"`
+	DefaultModel string            `json:"default_model"`
+	Active       bool              `json:"active"`
+	AuthHeader   string            `json:"auth_header"`
+	AuthPrefix   string            `json:"auth_prefix"`
+	Namespace    string            `json:"namespace,omitempty"`
+	Tags         []string          `json:"tags,omitempty"`
+	ExtraHeaders map[string]string `json:"extra_headers,omitempty"`
 }
 
 type applyReport struct {
@@ -52,8 +56,10 @@ type applyReport struct {
 
 // Entrada já validada pelas regras do POST /api/keyhybrid/keys
 type vaultItem struct {
-	alias, provider, kind, secret, baseURL, defaultModel, authHeader, authPrefix string
-	ativa                                                                        bool
+	alias, provider, kind, secret, baseURL, defaultModel, authHeader, authPrefix, namespace string
+	tags                                                                                    []string
+	extraHeaders                                                                            map[string]string
+	ativa                                                                                   bool
 }
 
 type vaultPlano struct {
@@ -95,7 +101,7 @@ func dumpVault(app core.App) (vaultDoc, error) {
 	entries := make([]vaultEntry, 0, len(recs))
 	for _, r := range recs {
 		alias := r.GetString("alias")
-		plain, err := decryptSecretAtRestBytes(r.GetString("secret_key"))
+		plain, err := decryptRecordSecretBytes(r)
 		if err != nil {
 			return vaultDoc{}, fmt.Errorf("vault-dump: não foi possível decifrar a chave %s", alias)
 		}
@@ -111,9 +117,16 @@ func dumpVault(app core.App) (vaultDoc, error) {
 			Active:       r.GetBool("active"),
 			AuthHeader:   r.GetString("auth_header"),
 			AuthPrefix:   r.GetString("auth_prefix"),
+			Namespace:    r.GetString("namespace"),
+			Tags:         getRecordStringSlice(r, "tags"),
+			ExtraHeaders: getRecordStringMap(r, "extra_headers"),
 		})
 	}
 	sort.SliceStable(entries, func(i, j int) bool {
+		ni, nj := strings.ToLower(entries[i].Namespace), strings.ToLower(entries[j].Namespace)
+		if ni != nj {
+			return ni < nj
+		}
 		return strings.ToLower(entries[i].Alias) < strings.ToLower(entries[j].Alias)
 	})
 	return vaultDoc{Format: vaultFormat, Version: vaultVersion, Entries: entries}, nil
@@ -133,12 +146,15 @@ func validarVaultEntries(entries []vaultEntry) ([]vaultItem, error) {
 			Kind:         e.Kind,
 			AuthHeader:   e.AuthHeader,
 			AuthPrefix:   e.AuthPrefix,
+			Namespace:    e.Namespace,
+			Tags:         e.Tags,
+			ExtraHeaders: e.ExtraHeaders,
 		}
 		baseURL, authHeader, authPrefix, err := validarChave(&req)
 		if err != nil {
 			return nil, fmt.Errorf("vault-apply: chave %q inválida: %v", e.Alias, err)
 		}
-		chave := strings.ToLower(req.Alias)
+		chave := strings.ToLower(req.Namespace) + "\x00" + strings.ToLower(req.Alias)
 		if vistos[chave] {
 			return nil, fmt.Errorf("vault-apply: alias duplicado no documento: %q", req.Alias)
 		}
@@ -152,22 +168,25 @@ func validarVaultEntries(entries []vaultEntry) ([]vaultItem, error) {
 			defaultModel: req.DefaultModel,
 			authHeader:   authHeader,
 			authPrefix:   authPrefix,
+			namespace:    req.Namespace,
+			tags:         req.Tags,
+			extraHeaders: req.ExtraHeaders,
 			ativa:        e.Active,
 		})
 	}
 	return itens, nil
 }
 
-func existeAlias(recs []*core.Record, alias string) bool {
+func existeNamespaceAlias(recs []*core.Record, namespace, alias string) bool {
 	for _, r := range recs {
-		if strings.EqualFold(r.GetString("alias"), alias) {
+		if strings.EqualFold(r.GetString("namespace"), namespace) && strings.EqualFold(r.GetString("alias"), alias) {
 			return true
 		}
 	}
 	return false
 }
 
-// Regra de ativa: no máximo uma IA ativa; serviço nunca ativo
+// Regra de ativa: no máximo uma IA ativa; serviço e secret nunca ativos
 func planejarVault(recs []*core.Record, itens []vaultItem, mode string) vaultPlano {
 	p := vaultPlano{added: []string{}, conflicts: []string{}, totalAntes: len(recs)}
 	existentes := recs
@@ -177,12 +196,12 @@ func planejarVault(recs []*core.Record, itens []vaultItem, mode string) vaultPla
 	}
 	iaAtiva := false
 	for _, r := range existentes {
-		if !isServiceKey(r) && r.GetBool("active") {
+		if isAIKey(r) && r.GetBool("active") {
 			iaAtiva = true
 		}
 	}
 	for _, it := range itens {
-		if mode == "merge" && existeAlias(existentes, it.alias) {
+		if mode == "merge" && existeNamespaceAlias(existentes, it.namespace, it.alias) {
 			p.conflicts = append(p.conflicts, it.alias)
 			continue
 		}
@@ -229,6 +248,7 @@ func applyVault(app core.App, doc vaultDoc, mode string, dryRun bool) (applyRepo
 		return planejarVault(recs, itens, mode).relatorio(mode, true), nil
 	}
 
+	now := time.Now().UTC().Format(time.RFC3339)
 	var rep applyReport
 	err = app.RunInTransaction(func(tx core.App) error {
 		recs, err := tx.FindAllRecords("vault_keys")
@@ -246,11 +266,16 @@ func applyVault(app core.App, doc vaultDoc, mode string, dryRun bool) (applyRepo
 			}
 		}
 		for _, it := range plano.inserir {
-			enc, err := encryptSecretAtRest(it.secret)
+			id, err := generateRecordID()
+			if err != nil {
+				return err
+			}
+			enc, err := encryptSecretAtRestWithAAD(it.secret, id, it.alias, it.namespace)
 			if err != nil {
 				return err
 			}
 			rec := core.NewRecord(col)
+			rec.Id = id
 			rec.Set("alias", it.alias)
 			rec.Set("provider", it.provider)
 			rec.Set("kind", it.kind)
@@ -260,6 +285,15 @@ func applyVault(app core.App, doc vaultDoc, mode string, dryRun bool) (applyRepo
 			rec.Set("auth_prefix", it.authPrefix)
 			rec.Set("default_model", it.defaultModel)
 			rec.Set("active", it.ativa)
+			rec.Set("namespace", it.namespace)
+			if len(it.tags) > 0 {
+				rec.Set("tags", it.tags)
+			}
+			if len(it.extraHeaders) > 0 {
+				rec.Set("extra_headers", it.extraHeaders)
+			}
+			rec.Set("version", 1)
+			rec.Set("updated_at", now)
 			if err := tx.Save(rec); err != nil {
 				return err
 			}
