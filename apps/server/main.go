@@ -1671,9 +1671,43 @@ func pickRecordByAlias(recs []*core.Record, alias string) *core.Record {
 
 func proxyServiceHandler(app core.App, cliToken string) func(*core.RequestEvent) error {
 	return func(evt *core.RequestEvent) error {
+		alias := evt.Request.PathValue("alias")
+		// A resposta do TRACE reflete os campos recebidos (RFC 9110 §9.3.8): ecoaria a chave injetada
+		// TRACK é o eco do IIS; o net/http não normaliza a caixa do método e há servidor que aceita "trace"
+		// O override segue ao provedor, e um provedor que o honre faria TRACE.
+		metodos := []string{evt.Request.Method}
+		for k, vs := range evt.Request.Header {
+			if n := strings.ReplaceAll(strings.ToLower(k), "_", "-"); n == "x-http-method-override" || n == "x-http-method" || n == "x-method-override" {
+				metodos = append(metodos, vs...)
+			}
+		}
+		// o provedor recebe a query crua; Query() descarta pares com ';' e diferencia caixa
+		for _, par := range strings.FieldsFunc(evt.Request.URL.RawQuery, func(c rune) bool { return c == '&' || c == ';' }) {
+			k, v, _ := strings.Cut(par, "=")
+			if dk, err := url.QueryUnescape(k); err == nil {
+				k = dk
+			}
+			if dv, err := url.QueryUnescape(v); err == nil {
+				v = dv
+			}
+			if strings.EqualFold(k, "_method") {
+				metodos = append(metodos, v)
+			}
+		}
+		for _, v := range metodos {
+			for _, m := range strings.Split(v, ",") {
+				if m = strings.ToUpper(strings.TrimSpace(m)); m == http.MethodTrace || m == http.MethodConnect || m == "TRACK" {
+					recordAudit(app, evt, "anonymous", "", "proxy", "", alias, http.StatusMethodNotAllowed)
+					return evt.Error(http.StatusMethodNotAllowed, "Método não permitido no proxy", nil)
+				}
+			}
+		}
 		actor, scopedTok, st, errMsg := authorizeRequest(app, evt.Request, cliToken, "", true, "proxy")
+		if st == http.StatusUnauthorized && extractRequestToken(evt.Request) == "" {
+			actor, scopedTok, st, errMsg = tokenNoCabecalhoDoAlias(app, evt.Request, alias)
+		}
 		if st != 0 {
-			recordAudit(app, evt, actor, tokenIDOf(scopedTok), "proxy", "", evt.Request.PathValue("alias"), st)
+			recordAudit(app, evt, actor, tokenIDOf(scopedTok), "proxy", "", alias, st)
 			if st == http.StatusTooManyRequests {
 				return evt.Error(http.StatusTooManyRequests, errMsg, nil)
 			}
@@ -1682,8 +1716,6 @@ func proxyServiceHandler(app core.App, cliToken string) func(*core.RequestEvent)
 			}
 			return evt.UnauthorizedError("Token local inválido", nil)
 		}
-
-		alias := evt.Request.PathValue("alias")
 		if scopedTok != nil && !scopedTok.AllowsAlias(alias) {
 			recordAudit(app, evt, actor, scopedTok.ID, "proxy", "", alias, http.StatusForbidden)
 			return evt.ForbiddenError("Token sem permissão para o alias solicitado", nil)
@@ -1766,13 +1798,17 @@ func proxyServiceHandler(app core.App, cliToken string) func(*core.RequestEvent)
 		if authName == "" {
 			authName, authPrefix = "Authorization", "Bearer "
 		}
+		extraHeaders := getRecordStringMap(rec, "extra_headers")
+		if scopedTok != nil && tokenEscopadoVazaria(evt.Request, authName, extraHeaders) {
+			recordAudit(app, evt, actor, scopedTok.ID, "proxy", ns, alias, http.StatusBadRequest)
+			return evt.BadRequestError("Token escopado iria para o provedor, ou a query tem escape inválido: mande o token só no cabeçalho de autenticação", nil)
+		}
 		secret, err := segredoDoRegistro(evt, rec)
 		if err != nil {
 			recordAudit(app, evt, actor, tokenIDOf(scopedTok), "proxy", ns, alias, http.StatusInternalServerError)
 			return err
 		}
 
-		extraHeaders := getRecordStringMap(rec, "extra_headers")
 		if len(extraHeaders) > 0 {
 			resolvedHeaders := make(map[string]string, len(extraHeaders))
 			for hk, hv := range extraHeaders {

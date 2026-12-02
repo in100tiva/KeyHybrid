@@ -144,6 +144,18 @@ O `/reveal` recusa o `.cli.token` com `401` e continua recusando qualquer requis
 
 **Limite honesto:** dois processos do mesmo usuário não se separam por completo. Um processo que consiga ler `~/.keyhybrid/.reveal.token` (ou o `pb_data` e a chave mestra) ainda tira o cofre. A separação protege contra o uso do token que a documentação manda o agente usar no proxy e contra comandos óbvios (`vault-dump | cat`, `curl /reveal` com o `.cli.token`), por exemplo de um agente enganado por prompt injection. Agentes devem receber só o `.cli.token`, nunca o `.reveal.token`.
 
+## Token escopado no `/proxy`
+
+O `/proxy/<alias>` aceita um token escopado (`kh_st_…`) com escopo `proxy` em `X-KeyHybrid-Token`, em `Authorization: Bearer` e, desde a [#85](https://github.com/in100tiva/KeyHybrid/issues/85), no próprio cabeçalho de autenticação do alias (por exemplo `x-api-key` ou `x-goog-api-key`), que é onde alguns SDKs põem a chave. Neste último caminho:
+
+- requisição com `Origin` ou `Sec-Fetch-Site` recebe `403`, inclusive das origens do app;
+- o `.cli.token` não vale;
+- o gateway apaga esse cabeçalho e a chave real segue no cabeçalho de autenticação do alias, e o destino continua sendo só a `base_url` do alias, com a mesma trava anti-SSRF.
+
+Com token escopado, dá `400`: um `kh_st_` na query (cru ou codificado uma vez) ou em qualquer outro cabeçalho que seguiria ao provedor, e uma query com escape inválido. Assim, um `kh_st_` escrito por extenso (ou codificado uma vez na query) não segue ao provedor pela query nem pelos cabeçalhos. `TRACE`, `TRACK` e `CONNECT`, em qualquer caixa, também quando pedidos por `X-HTTP-Method-Override`, `X-HTTP-Method` ou `X-Method-Override` (inclusive em lista, com `_` no nome ou por `_method` na query), dão `405` em todo o `/proxy`, porque a resposta do `TRACE` devolveria o cabeçalho com a chave. Uma chamada ao `/proxy` dura no máximo 5 minutos, igual ao `/v1`.
+
+**Limite honesto:** a resposta do provedor chega inteira a quem chamou. Um endpoint do provedor que ecoe o cabeçalho de autenticação (mensagem de erro, rota de depuração) entrega a chave. Enquanto vale, o token escopado tem o poder da chave em qualquer caminho da `base_url` do alias; ele é limitado pelo `expires_at`, revogável e auditado. O caminho da URL e o corpo não são conferidos, nem um `kh_st_` codificado num cabeçalho ou codificado mais de uma vez na query: um token posto assim segue ao provedor. O caminho e a query, mesmo de uma chamada recusada, ficam no log de requisições do gateway em `pb_data`.
+
 ## Nosso compromisso
 
 | Etapa | Prazo alvo |
