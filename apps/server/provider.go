@@ -599,13 +599,12 @@ func aggregateEnabledModels(ctx context.Context, records []*core.Record) ModelLi
 		// Se for OpenRouter e tiver chave, tentar buscar modelos dinamicamente com timeout curto
 		if provider == ProviderOpenRouter {
 			// segredo que não decifra: fica só a lista fixa, sem chamar a OpenRouter
-			secretKey, err := decryptSecretAtRest(r.GetString("secret_key"))
+			secretKey, err := decryptRecordSecret(r)
 			if err == nil && secretKey != "" {
-				client := &http.Client{Timeout: 2 * time.Second}
 				req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://openrouter.ai/api/v1/models/user", nil)
 				if err == nil {
 					req.Header.Set("Authorization", "Bearer "+secretKey)
-					if resp, err := client.Do(req); err == nil && resp.StatusCode == http.StatusOK {
+					if resp, err := v1ModelsClient.Do(req); err == nil && resp.StatusCode == http.StatusOK {
 						var orResp struct {
 							Data []struct {
 								ID string `json:"id"`

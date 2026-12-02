@@ -4,15 +4,24 @@ package main
 
 import (
 	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
+	"strings"
+	"syscall"
 	"time"
 
 	"github.com/godbus/dbus/v5"
@@ -21,8 +30,13 @@ import (
 
 // No Linux a chave mestra mora no chaveiro do sistema (Secret Service) e o
 // .master.key.wrapped guarda só este marcador, sem nada secreto (#40).
+// Em ambiente headless sem Secret Service, pode ser selada por KEK externa
+// ($CREDENTIALS_DIRECTORY/master.key ou KEYHYBRID_KEK_FD) com o prefixo marcadorKEK.
 // O arquivo continua existindo para a regra da #41 (sem arquivo + data.db = recusa).
-var marcadorChaveiro = []byte("keyhybrid:secret-service:v1\n")
+var (
+	marcadorChaveiro = []byte("keyhybrid:secret-service:v1\n")
+	marcadorKEK      = []byte("keyhybrid:kek:v1:")
+)
 
 const servicoChaveiro = "KeyHybrid"
 
@@ -43,10 +57,135 @@ func usuarioChaveiro(dir string) string {
 	return "master-key:" + dir
 }
 
-// Chave nova (ou a .master.key antiga): no chaveiro, com leitura de volta conferida.
-// Sem Secret Service (container, sem sessão D-Bus) fica em claro, como antes, e avisa.
+func parseKEKBytes(raw []byte) ([]byte, error) {
+	if len(raw) == 32 {
+		return bytes.Clone(raw), nil
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 32 {
+		return bytes.Clone(trimmed), nil
+	}
+	if len(trimmed) == 64 {
+		if decoded, err := hex.DecodeString(string(trimmed)); err == nil && len(decoded) == 32 {
+			return decoded, nil
+		}
+	}
+	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding} {
+		if decoded, err := enc.DecodeString(string(trimmed)); err == nil && len(decoded) == 32 {
+			return decoded, nil
+		}
+	}
+	return nil, errors.New("KEK externa inválida (esperava 32 bytes crus, 64 hex ou base64 de 32 bytes)")
+}
+
+func lerKEKDeFD(rawFD string) ([]byte, error) {
+	fd, err := strconv.Atoi(strings.TrimSpace(rawFD))
+	if err != nil || fd < 3 {
+		return nil, fmt.Errorf("KEYHYBRID_KEK_FD inválido (%q): use descritor >= 3", rawFD)
+	}
+	dupFD, err := syscall.Dup(fd)
+	if err != nil {
+		return nil, fmt.Errorf("falha ao duplicar KEYHYBRID_KEK_FD=%d: %w", fd, err)
+	}
+	f := os.NewFile(uintptr(dupFD), "keyhybrid-kek-fd")
+	if f == nil {
+		_ = syscall.Close(dupFD)
+		return nil, errors.New("falha ao abrir KEYHYBRID_KEK_FD")
+	}
+	defer f.Close()
+	_, _ = f.Seek(0, io.SeekStart) // arquivos regulares suportam re-leitura; pipes ignoram
+	raw, err := io.ReadAll(io.LimitReader(f, 4096))
+	if err != nil {
+		return nil, fmt.Errorf("falha ao ler KEYHYBRID_KEK_FD: %w", err)
+	}
+	defer clear(raw)
+	return parseKEKBytes(raw)
+}
+
+// Em Linux headless sem Secret Service: checa $CREDENTIALS_DIRECTORY/master.key (systemd-creds)
+// e KEYHYBRID_KEK_FD antes de recorrer ao arquivo local 0600.
+func lerKEKExterna() (kek []byte, fonte string, configurada bool, err error) {
+	if credsDir := strings.TrimSpace(os.Getenv("CREDENTIALS_DIRECTORY")); credsDir != "" {
+		credPath := filepath.Join(credsDir, "master.key")
+		raw, rerr := os.ReadFile(credPath)
+		if rerr == nil {
+			defer clear(raw)
+			k, perr := parseKEKBytes(raw)
+			if perr != nil {
+				return nil, "systemd-creds", true, fmt.Errorf("%s: %w", credPath, perr)
+			}
+			return k, "systemd-creds", true, nil
+		}
+		if !errors.Is(rerr, fs.ErrNotExist) {
+			return nil, "systemd-creds", true, fmt.Errorf("falha ao ler %s: %w", credPath, rerr)
+		}
+	}
+	if rawFD := strings.TrimSpace(os.Getenv("KEYHYBRID_KEK_FD")); rawFD != "" {
+		k, ferr := lerKEKDeFD(rawFD)
+		if ferr != nil {
+			return nil, "KEYHYBRID_KEK_FD", true, ferr
+		}
+		return k, "KEYHYBRID_KEK_FD", true, nil
+	}
+	return nil, "", false, nil
+}
+
+func selarComKEK(kek, key []byte) ([]byte, error) {
+	block, err := aes.NewCipher(kek)
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+		return nil, err
+	}
+	sealed := gcm.Seal(nonce, nonce, key, []byte("keyhybrid:kek:v1"))
+	out := make([]byte, 0, len(marcadorKEK)+base64.StdEncoding.EncodedLen(len(sealed)))
+	out = append(out, marcadorKEK...)
+	out = base64.StdEncoding.AppendEncode(out, sealed)
+	return out, nil
+}
+
+func abrirComKEK(kek, wrapped []byte) ([]byte, error) {
+	b64 := bytes.TrimSpace(bytes.TrimPrefix(wrapped, marcadorKEK))
+	raw, err := base64.StdEncoding.DecodeString(string(b64))
+	if err != nil {
+		return nil, fmt.Errorf("envelope KEK inválido: %w", err)
+	}
+	block, err := aes.NewCipher(kek)
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil || len(raw) < gcm.NonceSize() {
+		return nil, errors.New("envelope KEK malformado")
+	}
+	nonce := raw[:gcm.NonceSize()]
+	ct := raw[gcm.NonceSize():]
+	return gcm.Open(nil, nonce, ct, []byte("keyhybrid:kek:v1"))
+}
+
+// Chave nova (ou a .master.key antiga): no chaveiro, ou selada por KEK headless
+// ($CREDENTIALS_DIRECTORY/master.key / KEYHYBRID_KEK_FD), ou em claro como fallback com aviso.
 func selarChave(dir string, key []byte) ([]byte, error) {
 	if !chaveiroExiste() {
+		kek, fonte, ok, err := lerKEKExterna()
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			defer clear(kek)
+			sealed, serr := selarComKEK(kek, key)
+			if serr != nil {
+				return nil, fmt.Errorf("falha ao selar chave mestra com KEK (%s): %w", fonte, serr)
+			}
+			log.Printf("[KeyHybrid] chave mestra selada via KEK headless (%s) em %s", fonte, filepath.Join(dir, ".master.key.wrapped"))
+			return sealed, nil
+		}
 		log.Printf("[KeyHybrid] AVISO: sem Secret Service nesta sessão (sem D-Bus, ex. container): a chave mestra fica EM CLARO em %s", filepath.Join(dir, ".master.key.wrapped"))
 		return bytes.Clone(key), nil
 	}
@@ -57,7 +196,8 @@ func selarChave(dir string, key []byte) ([]byte, error) {
 }
 
 // Marcador: lê do chaveiro, esperando ele destravar; nunca cria chave nova nem volta para arquivo.
-// 32 bytes crus: arquivo legado, que é migrado para o chaveiro quando der.
+// Envelope KEK: decifra usando $CREDENTIALS_DIRECTORY/master.key ou KEYHYBRID_KEK_FD.
+// 32 bytes crus: arquivo legado, que é migrado para o chaveiro ou KEK externa quando disponível.
 func abrirChaveSelada(dir string, data []byte) ([]byte, error) {
 	caminho := filepath.Join(dir, ".master.key.wrapped")
 	switch {
@@ -72,14 +212,44 @@ func abrirChaveSelada(dir string, data []byte) ([]byte, error) {
 			return nil, fmt.Errorf("a chave mestra está no chaveiro do sistema (Secret Service), mas não foi lida em %s: %w; destrave o chaveiro (entre na sessão do usuário) e suba de novo; se o chaveiro foi recriado, mova este arquivo e a pasta pb_data para outro lugar e restaure o backup .khvault pelo app", esperaChaveiro, err)
 		}
 		return k, nil
+	case bytes.HasPrefix(data, marcadorKEK):
+		kek, _, ok, err := lerKEKExterna()
+		if err != nil {
+			return nil, fmt.Errorf("falha ao ler KEK externa: %w", err)
+		}
+		if !ok {
+			return nil, errors.New("a chave mestra está selada por KEK externa, mas nem $CREDENTIALS_DIRECTORY/master.key nem KEYHYBRID_KEK_FD estão disponíveis")
+		}
+		defer clear(kek)
+		k, err := abrirComKEK(kek, data)
+		if err != nil {
+			return nil, fmt.Errorf("falha ao decifrar chave mestra com a KEK externa: %w", err)
+		}
+		return k, nil
 	case len(data) == 32:
 		k := bytes.Clone(data)
-		if err := migrarParaChaveiro(dir, caminho, k); err != nil {
-			log.Printf("[KeyHybrid] AVISO: chave mestra ainda EM CLARO em %s: chaveiro indisponível (%v)", caminho, err)
+		if chaveiroExiste() {
+			if err := migrarParaChaveiro(dir, caminho, k); err != nil {
+				log.Printf("[KeyHybrid] AVISO: chave mestra ainda EM CLARO em %s: chaveiro indisponível (%v)", caminho, err)
+			}
+			return k, nil
+		}
+		kek, fonte, ok, err := lerKEKExterna()
+		if err != nil {
+			log.Printf("[KeyHybrid] AVISO: chave mestra ainda EM CLARO em %s: KEK externa inválida (%v)", caminho, err)
+			return k, nil
+		}
+		if ok {
+			defer clear(kek)
+			if sealed, serr := selarComKEK(kek, k); serr == nil {
+				if werr := gravarAtomico(caminho, sealed); werr == nil {
+					log.Printf("[KeyHybrid] chave mestra migrada de texto claro para KEK headless (%s) em %s", fonte, caminho)
+				}
+			}
 		}
 		return k, nil
 	default:
-		return nil, fmt.Errorf("formato inválido (%d bytes): esperava o marcador do chaveiro ou 32 bytes", len(data))
+		return nil, fmt.Errorf("formato inválido (%d bytes): esperava o marcador do chaveiro, envelope KEK ou 32 bytes", len(data))
 	}
 }
 

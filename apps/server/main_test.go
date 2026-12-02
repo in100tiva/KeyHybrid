@@ -77,6 +77,7 @@ func TestBuildProxyTarget(t *testing.T) {
 }
 
 func TestForwardToService(t *testing.T) {
+	t.Setenv("KEYHYBRID_ALLOW_PRIVATE_UPSTREAMS", "1")
 	var visitados []string
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		visitados = append(visitados, r.URL.Path)

@@ -23,7 +23,18 @@ var (
 	aliasRe      = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
 	authHeaderRe = regexp.MustCompile(`^[A-Za-z0-9-]{1,64}$`)
 	envNameRe    = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	namespaceRe  = regexp.MustCompile(`^[A-Za-z0-9._/-]{1,128}$`)
 )
+
+// ServerConfig agrupa as opções de transporte e segurança em modo servidor/multi-app.
+type ServerConfig struct {
+	UnixSocket          string
+	AllowedHosts        []string
+	RequireScopedTokens bool
+	TLSCert             string
+	TLSKey              string
+	TLSClientCA         string
+}
 
 func homeDir() string {
 	if h := os.Getenv("KEYHYBRID_HOME"); h != "" {
@@ -51,10 +62,34 @@ func isAllowedAuthHeader(h string) bool {
 		"upgrade", "content-encoding", "expect", "forwarded":
 		return false
 	}
-	if strings.HasPrefix(lh, "proxy-") || strings.HasPrefix(lh, "x-forwarded-") {
+	if strings.HasPrefix(lh, "proxy-") || strings.HasPrefix(lh, "x-forwarded-") || strings.HasPrefix(lh, "x-keyhybrid-") {
 		return false
 	}
 	return true
+}
+
+func isSafeHeaderValue(v string) bool {
+	return !strings.ContainsAny(v, "\r\n\x00")
+}
+
+func validateNamespace(raw string) (string, error) {
+	ns := strings.TrimSpace(raw)
+	if ns == "" {
+		return "", nil
+	}
+	ns = strings.Trim(ns, "/")
+	if ns == "" {
+		return "", errors.New("namespace inválido")
+	}
+	if !namespaceRe.MatchString(ns) || strings.Contains(ns, "//") || strings.Contains(ns, "..") {
+		return "", errors.New("namespace inválido: use letras, números, ponto, traço, sublinhado ou / (sem ..)")
+	}
+	for _, seg := range strings.Split(ns, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", errors.New("namespace inválido")
+		}
+	}
+	return ns, nil
 }
 
 // Origens do WebView (Tauri) e da interface local; qualquer outra leva 403
@@ -82,18 +117,70 @@ func rotaPermitida(p string) bool {
 	return false
 }
 
-// Barra DNS rebinding: o Host precisa ser loopback
-func hostAllowed(host string) bool {
-	name := host
-	if h, _, err := net.SplitHostPort(host); err == nil {
+func isUnixSocketRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if addr, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr); ok && addr != nil && addr.Network() == "unix" {
+		return true
+	}
+	return false
+}
+
+func normalizeHostName(host string) string {
+	name := strings.TrimSpace(host)
+	if h, _, err := net.SplitHostPort(name); err == nil {
 		name = h
 	}
 	name = strings.Trim(name, "[]")
+	return strings.ToLower(name)
+}
+
+// Barra DNS rebinding: o Host precisa ser loopback
+func hostAllowed(host string) bool {
+	name := normalizeHostName(host)
 	return name == "127.0.0.1" || name == "localhost" || name == "::1"
+}
+
+func hostAllowedWithExtras(host string, extras []string) bool {
+	if hostAllowed(host) {
+		return true
+	}
+	name := normalizeHostName(host)
+	if name == "" {
+		return false
+	}
+	for _, extra := range extras {
+		norm := normalizeHostName(extra)
+		if norm == "" || norm == "*" {
+			continue
+		}
+		if name == norm {
+			return true
+		}
+	}
+	return false
+}
+
+func requestHostAllowed(r *http.Request, cfg ServerConfig) bool {
+	if isUnixSocketRequest(r) {
+		return true
+	}
+	return hostAllowedWithExtras(r.Host, cfg.AllowedHosts)
 }
 
 func originAllowed(origin, host string) bool {
 	return allowedOrigins[origin] || origin == "http://"+host
+}
+
+func originAllowedWithConfig(origin, host string, cfg ServerConfig) bool {
+	if originAllowed(origin, host) {
+		return true
+	}
+	if host != "" && (cfg.TLSCert != "" || len(cfg.AllowedHosts) > 0) {
+		return origin == "https://"+host
+	}
+	return false
 }
 
 func cliTokenPath() string {
@@ -159,28 +246,163 @@ func tokenValid(r *http.Request, token string) bool {
 	return false
 }
 
+// extractRequestToken extrai o token explícito (X-KeyHybrid-Token ou Bearer que não seja kh-<alias>).
+func extractRequestToken(r *http.Request) string {
+	if got := strings.TrimSpace(r.Header.Get("X-KeyHybrid-Token")); got != "" {
+		return got
+	}
+	auth := strings.TrimSpace(r.Header.Get("Authorization"))
+	if strings.HasPrefix(strings.ToLower(auth), "bearer ") {
+		bearer := strings.TrimSpace(auth[7:])
+		if !strings.HasPrefix(strings.ToLower(bearer), "kh-") {
+			return bearer
+		}
+	}
+	return ""
+}
+
+func tokenIDOf(tok *ServiceToken) string {
+	if tok == nil {
+		return ""
+	}
+	return tok.ID
+}
+
+// authorizeRequest autentica token local (.cli.token / .reveal.token) ou scoped token (kh_st_*).
+func authorizeRequest(
+	app core.App,
+	r *http.Request,
+	cliToken, revealToken string,
+	allowCLIToken bool,
+	acceptedScopes ...string,
+) (actor string, scopedTok *ServiceToken, status int, msg string) {
+	if revealToken != "" && revealTokenValid(r, revealToken) {
+		return "local-reveal", nil, 0, ""
+	}
+	if allowCLIToken && tokenValid(r, cliToken) {
+		return "local-cli", nil, 0, ""
+	}
+	candidate := extractRequestToken(r)
+	if strings.HasPrefix(candidate, scopedTokenPrefix) {
+		stTok, st, errMsg := authenticateScopedToken(app, candidate)
+		if st != 0 {
+			return "scoped-token", nil, st, errMsg
+		}
+		allowedScope := false
+		for _, s := range acceptedScopes {
+			if stTok.HasScope(s) {
+				allowedScope = true
+				break
+			}
+		}
+		if !allowedScope {
+			return "scoped-token:" + stTok.Name, stTok, http.StatusForbidden, "Token sem escopo permitido para esta operação"
+		}
+		return "scoped-token:" + stTok.Name, stTok, 0, ""
+	}
+	return "anonymous", nil, http.StatusUnauthorized, "Token inválido ou ausente"
+}
+
 // Autoriza uma chamada /v1/*. Devolve o alias pedido ("" = chave ativa) ou status+corpo do erro.
-// "Bearer kh-<alias>" de alias de IA existente (ou kh-default) dispensa o token local, por
-// compatibilidade com clientes OpenAI; kh-<alias> inexistente dá 404 com a lista; qualquer
-// outro caso (outro Bearer, sem Authorization, só X-Provider) exige o token local.
+// Modo padrão: "Bearer kh-<alias>" de alias de IA existente (ou kh-default) dispensa o token local,
+// por compatibilidade com clientes OpenAI; modo estrito (--require-scoped-tokens) desativa o bypass
+// e exige kh_st_* válido com escopo v1.
 func v1Auth(r *http.Request, token string, aiRecs []*core.Record) (alias string, status int, body map[string]any) {
+	a, _, st, errBody := v1AuthWithConfig(r, nil, token, aiRecs, ServerConfig{})
+	return a, st, errBody
+}
+
+func v1AuthWithConfig(
+	r *http.Request,
+	app core.App,
+	cliToken string,
+	aiRecs []*core.Record,
+	cfg ServerConfig,
+) (alias string, scopedTok *ServiceToken, status int, body map[string]any) {
+	var requestedAlias string
+	hasKhAlias := false
 	auth := strings.TrimSpace(r.Header.Get("Authorization"))
 	if strings.HasPrefix(strings.ToLower(auth), "bearer ") {
 		bearer := strings.ToLower(strings.TrimSpace(auth[7:]))
 		if a, ok := strings.CutPrefix(bearer, "kh-"); ok {
-			return v1Alias(a, aiRecs)
+			hasKhAlias = true
+			requestedAlias = a
 		}
 	}
-	if !tokenValid(r, token) {
-		return "", http.StatusUnauthorized, map[string]any{
+
+	candidate := extractRequestToken(r)
+
+	// Modo estrito multi-app: desativa bypass kh-<alias>, nunca lista aliases no 404, exige kh_st_* com escopo v1
+	if cfg.RequireScopedTokens {
+		if !strings.HasPrefix(candidate, scopedTokenPrefix) {
+			return "", nil, http.StatusUnauthorized, map[string]any{
+				"message": "Modo estrito ativo: informe um scoped token kh_st_* válido com escopo v1",
+			}
+		}
+		tok, st, errMsg := authenticateScopedToken(app, candidate)
+		if st != 0 {
+			return "", nil, st, map[string]any{"error": errMsg}
+		}
+		if !tok.HasScope("v1") {
+			return "", tok, http.StatusForbidden, map[string]any{
+				"error": "Token sem escopo v1",
+			}
+		}
+		if hasKhAlias {
+			if strings.EqualFold(strings.TrimSpace(requestedAlias), "default") {
+				return "", tok, 0, nil
+			}
+			if !tok.AllowsAlias(requestedAlias) {
+				return "", tok, http.StatusForbidden, map[string]any{
+					"error": "Token sem permissão para o alias solicitado",
+				}
+			}
+			a, vSt, vBody := v1AliasWithList(requestedAlias, aiRecs, false)
+			return a, tok, vSt, vBody
+		}
+		return "", tok, 0, nil
+	}
+
+	// Modo padrão: também aceita scoped token kh_st_* se fornecido explicitamente
+	if strings.HasPrefix(candidate, scopedTokenPrefix) {
+		tok, st, errMsg := authenticateScopedToken(app, candidate)
+		if st != 0 {
+			return "", nil, st, map[string]any{"error": errMsg}
+		}
+		if !tok.HasScope("v1") {
+			return "", tok, http.StatusForbidden, map[string]any{"error": "Token sem escopo v1"}
+		}
+		if hasKhAlias {
+			if strings.EqualFold(strings.TrimSpace(requestedAlias), "default") {
+				return "", tok, 0, nil
+			}
+			if !tok.AllowsAlias(requestedAlias) {
+				return "", tok, http.StatusForbidden, map[string]any{"error": "Token sem permissão para o alias solicitado"}
+			}
+			a, vSt, vBody := v1AliasWithList(requestedAlias, aiRecs, true)
+			return a, tok, vSt, vBody
+		}
+		return "", tok, 0, nil
+	}
+
+	if hasKhAlias {
+		a, vSt, vBody := v1Alias(requestedAlias, aiRecs)
+		return a, nil, vSt, vBody
+	}
+	if !tokenValid(r, cliToken) {
+		return "", nil, http.StatusUnauthorized, map[string]any{
 			"message": "Informe Authorization: Bearer kh-<alias> de uma chave cadastrada ou o X-KeyHybrid-Token",
 		}
 	}
-	return "", 0, nil
+	return "", nil, 0, nil
 }
 
 // Confere um alias explícito: "default" é a chave ativa; alias de IA inexistente dá 404 com a lista.
 func v1Alias(a string, aiRecs []*core.Record) (string, int, map[string]any) {
+	return v1AliasWithList(a, aiRecs, true)
+}
+
+func v1AliasWithList(a string, aiRecs []*core.Record, includeAliases bool) (string, int, map[string]any) {
 	a = strings.ToLower(strings.TrimSpace(a))
 	if a == "default" {
 		return "", 0, nil
@@ -192,10 +414,13 @@ func v1Alias(a string, aiRecs []*core.Record) (string, int, map[string]any) {
 		}
 		aliases = append(aliases, rec.GetString("alias"))
 	}
-	return "", http.StatusNotFound, map[string]any{
-		"error":   "alias " + a + " não cadastrado no KeyHybrid",
-		"aliases": aliases,
+	body := map[string]any{
+		"error": "alias " + a + " não cadastrado no KeyHybrid",
 	}
+	if includeAliases {
+		body["aliases"] = aliases
+	}
+	return "", http.StatusNotFound, body
 }
 
 // Base de chave de serviço: só https, sem usuário, query nem fragmento; barra final removida
