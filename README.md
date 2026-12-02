@@ -6,7 +6,7 @@
 [![Release](https://img.shields.io/github/v/release/in100tiva/KeyHybrid?style=flat-square&color=3DA639)](https://github.com/in100tiva/KeyHybrid/releases)
 [![Container](https://img.shields.io/badge/ghcr.io-keyhybrid-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/in100tiva/KeyHybrid/pkgs/container/keyhybrid)
 [![Docs](https://img.shields.io/badge/docs-GitHub%20Pages-1f6feb?style=flat-square)](https://in100tiva.github.io/KeyHybrid/)
-[![License: MIT](https://img.shields.io/badge/license-MIT-3DA639?style=flat-square)](LICENSE)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-3DA639?style=flat-square)](LICENSE)
 
 ![Go](https://img.shields.io/badge/Go-00ADD8?style=flat-square&logo=go&logoColor=white)
 ![Rust](https://img.shields.io/badge/Rust-000000?style=flat-square&logo=rust&logoColor=white)
@@ -201,4 +201,4 @@ docker-compose.yml # execução local do gateway em 127.0.0.1:8090
 
 ## Licença
 
-[MIT](LICENSE) © Luan Oliveira dos Santos
+[Apache-2.0](LICENSE) © Luan Oliveira dos Santos

@@ -15,7 +15,7 @@
     "test": "node --experimental-strip-types --test test/*.test.ts",
     "tauri": "tauri"
   },
-  "license": "MIT",
+  "license": "Apache-2.0",
   "dependencies": {
     "@tauri-apps/api": "^2",
     "@tauri-apps/plugin-opener": "^2"

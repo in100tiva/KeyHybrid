@@ -6,6 +6,10 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o 
 
 ## [Não publicado]
 
+### Alterado
+
+- **Licença**: o projeto passa de MIT para [Apache-2.0](LICENSE), que soma ao MIT a concessão explícita de patentes e a proteção de marca. As versões já publicadas (até a 0.2.0) continuam sob MIT.
+
 ## [0.2.0] - 2026-11-27
 
 ### Adicionado
