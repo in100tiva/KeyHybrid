@@ -293,10 +293,10 @@ func khHTTPBaseURL(gw string) string {
 	return strings.TrimRight(gw, "/")
 }
 
-const khSobeServico = "Suba o serviço: systemctl --user start keyhybrid.service (ou abra o app KeyHybrid)."
+const khSobeServico = "Suba o serviço: systemctl --user start keyhybrid.service (ou abra o app KeyHybrid). No serviço de sistema: sudo systemctl start keyhybrid.service; o token local só é lido por quem está no grupo keyhybrid-cli, depois de entrar de novo na sessão."
 
 // O .reveal.token nasce no boot (#44): um gateway de versão anterior já no ar precisa reiniciar
-const khReiniciaServico = "Reinicie o serviço: systemctl --user restart keyhybrid.service (ou reabra o app KeyHybrid)."
+const khReiniciaServico = "Reinicie o serviço: systemctl --user restart keyhybrid.service (ou reabra o app KeyHybrid). No serviço de sistema (sudo systemctl restart keyhybrid.service), o kh run não lê o token de revelação: veja docs/USAGE.md, seção Serviço de sistema."
 
 // Chama o gateway; o token de revelação vai no cabeçalho e nunca é impresso. Erros saem em w com o próximo passo.
 func revealSecrets(w io.Writer, gw, token string, aliases []string) (map[string]string, int) {
