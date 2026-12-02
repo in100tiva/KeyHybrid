@@ -9,7 +9,7 @@ layout: default
 Seus agentes, scripts e IDE falam com `http://127.0.0.1:8090/v1` usando um token virtual (`Bearer kh-<alias>`). A chave real do provedor nunca sai do cofre criptografado e nunca aparece em arquivos `.env`, histórico de shell ou logs.
 
 [![Release](https://img.shields.io/github/v/release/in100tiva/KeyHybrid?style=flat-square)](https://github.com/in100tiva/KeyHybrid/releases)
-[![License: MIT](https://img.shields.io/badge/license-MIT-3DA639?style=flat-square)](https://github.com/in100tiva/KeyHybrid/blob/main/LICENSE)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-3DA639?style=flat-square)](https://github.com/in100tiva/KeyHybrid/blob/main/LICENSE)
 [![Container](https://img.shields.io/badge/ghcr.io-keyhybrid-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/in100tiva/KeyHybrid/pkgs/container/keyhybrid)
 
 ## Comece aqui
@@ -52,4 +52,4 @@ O gateway aceita clientes que falam o protocolo da OpenAI: SDKs oficiais, LangCh
 
 ## Licença
 
-[MIT](https://github.com/in100tiva/KeyHybrid/blob/main/LICENSE) © Luan Oliveira dos Santos
+[Apache-2.0](https://github.com/in100tiva/KeyHybrid/blob/main/LICENSE) © Luan Oliveira dos Santos

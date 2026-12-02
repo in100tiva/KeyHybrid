@@ -13,7 +13,7 @@ authors:
     website: 'https://github.com/in100tiva'
 repository-code: 'https://github.com/in100tiva/KeyHybrid'
 url: 'https://in100tiva.github.io/KeyHybrid/'
-license: MIT
+license: Apache-2.0
 type: software
 version: 0.1.0
 date-released: '2026-11-23'
