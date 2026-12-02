@@ -370,7 +370,11 @@ func tokenNoCabecalhoDoAlias(app core.App, r *http.Request, alias string) (actor
 	if r.Header.Get("Origin") != "" || r.Header.Get("Sec-Fetch-Site") != "" {
 		return "anonymous", nil, http.StatusForbidden, "Token no cabeçalho do provedor não vale para navegador"
 	}
-	recs, _ := app.FindAllRecords("vault_keys")
+	recs, err := app.FindAllRecords("vault_keys")
+	if err != nil {
+		log.Printf("[KeyHybrid] proxy: falha ao ler o cofre para o token no cabeçalho do alias %q: %v\n", alias, err)
+		return "anonymous", nil, http.StatusInternalServerError, "Falha ao consultar o cofre"
+	}
 	for _, rec := range recs {
 		if !isServiceKey(rec) || !strings.EqualFold(rec.GetString("alias"), alias) {
 			continue
