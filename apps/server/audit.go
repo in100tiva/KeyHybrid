@@ -104,7 +104,10 @@ func bindAuditRoutes(app core.App, cliToken string, regGET func(string, func(*co
 		limit := 100
 		if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
 			if parsed, err := strconv.Atoi(rawLimit); err == nil && parsed > 0 {
-				limit = min(parsed, 500)
+				if parsed > 500 {
+					parsed = 500
+				}
+				limit = parsed
 			}
 		}
 
@@ -116,7 +119,7 @@ func bindAuditRoutes(app core.App, cliToken string, regGET func(string, func(*co
 			return recs[i].GetString("timestamp") > recs[j].GetString("timestamp")
 		})
 
-		out := make([]AuditEvent, 0, min(limit, len(recs)))
+		out := []AuditEvent{}
 		for _, rec := range recs {
 			if hasNS && !strings.EqualFold(rec.GetString("namespace"), nsFilter) {
 				continue
