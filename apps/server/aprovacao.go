@@ -4,9 +4,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log"
 	"maps"
+	"net/http"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -14,6 +18,8 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
 
 // Desfechos de um pedido de revelação (#86).
@@ -70,6 +76,8 @@ type aprovacoes struct {
 	janelas, pausas      map[string]time.Time
 	limite               int
 	prazo, janela, pausa time.Duration
+	// simplificação: só os testes ligam o modo aprovação, antes de servir; o /reveal o lê uma vez por pedido, sem a.mu. Ler sob a.mu (ainda uma vez por pedido) quando o arquivo de modo puder mudá-lo com o gateway no ar
+	modoAprovacao bool
 }
 
 func novasAprovacoes() *aprovacoes {
@@ -252,3 +260,79 @@ func escapar(itens []string) []string {
 
 // relogio tira a leitura monotônica: no Linux ela para com a máquina suspensa e esticaria a janela de 15 min.
 func relogio() time.Time { return time.Now().Round(0) }
+
+// detalhePedido vai no detail do audit: o comando declarado e o desfecho, nunca segredo, token ou valor de cabeçalho.
+type detalhePedido struct {
+	PedidoID string `json:"pedido_id"`
+	Decisao  string `json:"decisao"`
+	comandoDeclarado
+}
+
+// esperarDecisao segura o /reveal até o app decidir. false: a resposta já foi escrita (ou err volta para o handler).
+func (a *aprovacoes) esperarDecisao(evt *core.RequestEvent, p *pedidoRevelacao) (bool, error) {
+	registrar := func(desfecho string, status int) error {
+		return recordAuditDetalhe(evt.App, evt, p.Ator, "", "reveal."+desfecho, p.Namespace, strings.Join(p.Aliases, ","), status,
+			detalhePedido{PedidoID: p.ID, Decisao: desfecho, comandoDeclarado: p.Comando})
+	}
+	if err := registrar("pending", http.StatusAccepted); err != nil {
+		log.Printf("[KeyHybrid] reveal: %v\n", err)
+		return false, evt.InternalServerError("Falha ao registrar o pedido; nada foi entregue", nil)
+	}
+	desfecho, falta := a.aguardar(evt.Request.Context(), p)
+	if desfecho == desfechoAprovado || desfecho == desfechoJanela {
+		// sem o registro da decisão não sai segredo
+		if err := registrar(desfecho, http.StatusOK); err != nil {
+			log.Printf("[KeyHybrid] reveal: %v\n", err)
+			return false, evt.InternalServerError("Falha ao registrar a decisão; nada foi entregue", nil)
+		}
+		return true, nil
+	}
+	status, corpo := http.StatusForbidden, map[string]any{"message": "Revelação não liberada pelo app: " + desfecho, "decision": desfecho}
+	if desfecho == desfechoCheia || desfecho == desfechoPausa {
+		status = http.StatusTooManyRequests
+	}
+	if desfecho == desfechoPausa {
+		corpo["retry_after"] = int((falta + time.Second - 1) / time.Second)
+	}
+	if err := registrar(desfecho, status); err != nil {
+		log.Printf("[KeyHybrid] reveal: %v\n", err) // nada sai: só loga
+	}
+	return false, evt.JSON(status, corpo)
+}
+
+// bindAprovacaoRoutes: só o canal do app lista e decide; navegador, .cli.token e kh_st_ ficam de fora.
+func bindAprovacaoRoutes(app core.App, revealToken string, a *aprovacoes, regGET, regPOST func(string, func(*core.RequestEvent) error)) {
+	soApp := func(acao string, h func(*core.RequestEvent) error) func(*core.RequestEvent) error {
+		return func(evt *core.RequestEvent) error {
+			if evt.Request.Header.Get("Origin") != "" {
+				recordAudit(app, evt, "browser", "", acao, "", "", http.StatusForbidden)
+				return evt.ForbiddenError("Aprovação não aceita requisição de navegador", nil)
+			}
+			if !canalDoApp(evt.Request, revealToken) {
+				recordAudit(app, evt, "anonymous", "", acao, "", "", http.StatusUnauthorized)
+				return evt.UnauthorizedError("Só o app lista e decide pedidos de revelação", nil)
+			}
+			return h(evt)
+		}
+	}
+	regGET("/api/keyhybrid/approvals", soApp("approvals.list", func(evt *core.RequestEvent) error {
+		modo, lista := "direct", a.listar()
+		if a.modoAprovacao {
+			modo = "approval"
+		}
+		return evt.JSON(http.StatusOK, map[string]any{"mode": modo, "total": len(lista), "pending": lista})
+	}))
+	regPOST("/api/keyhybrid/approvals/{id}", soApp("approvals.decide", func(evt *core.RequestEvent) error {
+		var req struct {
+			Allow  bool `json:"allow"`
+			Window bool `json:"window_15min"`
+		}
+		if err := json.NewDecoder(io.LimitReader(evt.Request.Body, 4<<10)).Decode(&req); err != nil {
+			return evt.BadRequestError("JSON inválido", err)
+		}
+		if !a.decidir(evt.Request.PathValue("id"), req.Allow, req.Window) {
+			return evt.NotFoundError("Pedido não está mais pendente", nil)
+		}
+		return evt.JSON(http.StatusOK, map[string]any{"decided": true})
+	}))
+}

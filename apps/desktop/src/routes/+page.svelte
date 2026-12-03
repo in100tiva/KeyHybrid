@@ -1,7 +1,8 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
+  import { openUrl } from "@tauri-apps/plugin-opener";
   import { onMount, tick } from "svelte";
-  import { SERVICES, detectProvider } from "../lib/providers.ts";
+  import { GUIA_VALIDADE, SERVICES, detectProvider } from "../lib/providers.ts";
   import { importRows, khRunCommand, planImport } from "../lib/envImport.ts";
   import type { ImportRow } from "../lib/envImport.ts";
   import { backupReminder, canConfirmReplace, defaultBackupName, formatBackupDate, passphraseStrength, validatePassphrase } from "../lib/backup.ts";
@@ -24,6 +25,10 @@
     base_url?: string | null;
     last_used_at?: string | null;
     last_status?: number | null;
+    // Validade e escopo DA CHAVE NO PROVEDOR e o aviso pronto do gateway (#87)
+    expira_em?: string | null;
+    escopo_provedor?: string | null;
+    aviso?: string | null;
   }
 
   const gatewayUrl = "http://127.0.0.1:8090";
@@ -35,6 +40,12 @@
   let viewedKeyId = $state("");
   // Chave aguardando confirmação de exclusão (um clique só não apaga segredo)
   let deletingId = $state<string | null>(null);
+  // Edição da validade e do escopo no provedor (#87): tela própria, aberta pelo botão "validade" da linha
+  let metaKey = $state<KeySafeView | null>(null);
+  let metaExpira = $state("");
+  let metaEscopo = $state("");
+  let metaErro = $state("");
+  let metaSalvando = $state(false);
   let selectedKey = $derived(
     keys.find((k) => k.id === viewedKeyId) ||
       keys.find((k) => k.active) ||
@@ -281,6 +292,48 @@
     } catch (err: any) {
       showNotice(String(err));
     }
+  }
+
+  // Validade e escopo no provedor (#87): abre a tela própria sem ativar a chave
+  function abrirMeta(k: KeySafeView) {
+    deletingId = null;
+    metaErro = "";
+    metaExpira = k.expira_em ?? "";
+    metaEscopo = k.escopo_provedor ?? "";
+    metaKey = k;
+  }
+
+  function fecharMeta() {
+    metaKey = null;
+    metaErro = "";
+  }
+
+  async function salvarMeta() {
+    const k = metaKey;
+    if (!k || metaSalvando) return;
+    metaSalvando = true;
+    metaErro = "";
+    try {
+      // O gateway troca os dois campos juntos: vazio limpa
+      await invoke("update_vault_key_meta", {
+        gatewayUrl,
+        id: k.id,
+        expiraEm: metaExpira.trim(),
+        escopoProvedor: metaEscopo.trim(),
+      });
+      fecharMeta();
+      await syncVault();
+      showNotice(`Validade de '${k.alias}' salva.`);
+    } catch (err) {
+      // Inclui o 404 do gateway antigo: o erro fica na tela e nada é dado como salvo
+      metaErro = String(err);
+    } finally {
+      metaSalvando = false;
+    }
+  }
+
+  function abrirDoc(url: string) {
+    openUrl(url).catch((err) => (metaErro = `Não deu para abrir o link: ${err}`));
   }
 
   function closeImport() {
@@ -1141,6 +1194,33 @@
       </div>
     </section>
 
+  {:else if metaKey}
+    {@const guia = Object.hasOwn(GUIA_VALIDADE, metaKey.provider) ? GUIA_VALIDADE[metaKey.provider] : undefined}
+    <!-- VALIDADE E ESCOPO DA CHAVE NO PROVEDOR (#87): só informativos, o gateway não recusa a chave por eles -->
+    <section class="import-stage">
+      <h2 class="import-title" tabindex="-1" use:focusTitle>Validade de '{metaKey.alias}'</h2>
+      <p class="import-note">
+        Copie do painel do provedor a validade e o escopo desta chave. O KeyHybrid só avisa: não consulta o provedor e não recusa a chave vencida.
+      </p>
+      {#if metaErro}
+        <p class="lock-error" role="alert">{metaErro}</p>
+      {/if}
+      <label class="backup-label" for="meta-expira">Validade no provedor (AAAA-MM-DD; vazio = sem validade)</label>
+      <input id="meta-expira" class="backup-input" type="text" placeholder="AAAA-MM-DD" maxlength="10" autocomplete="off" spellcheck="false" bind:value={metaExpira} />
+      <label class="backup-label" for="meta-escopo">Escopo no provedor (até 200 caracteres; nunca a chave)</label>
+      <input id="meta-escopo" class="backup-input" type="text" maxlength="200" autocomplete="off" spellcheck="false" bind:value={metaEscopo} />
+      {#if guia}
+        <p class="import-note">
+          Onde ver: {guia.onde}
+          <button class="inline-link" onclick={() => abrirDoc(guia.doc)}>Doc oficial</button>
+        </p>
+      {/if}
+      <div class="import-actions">
+        <button class="db-copy-action" disabled={metaSalvando} onclick={fecharMeta}>Cancelar</button>
+        <button class="db-copy-action" disabled={metaSalvando} onclick={salvarMeta}>Salvar</button>
+      </div>
+    </section>
+
   {:else}
     <!-- ═══════════════════════════════════════════════════════════════════ -->
     <!-- TELA PRINCIPAL (FIEL À REFERÊNCIA 2 - PLAN WISE + ANIMAÇÃO PINTEREST) -->
@@ -1225,6 +1305,9 @@
                   </div>
 
                   <div class="key-row-right">
+                    {#if k.aviso}
+                      <span class="aviso-chave" role="img" aria-label="Aviso: {k.aviso}" title={k.aviso}>⚠</span>
+                    {/if}
                     {#if usageRefused(k)}
                       <span class="usage-refused" title="o provedor recusou a chave">HTTP {k.last_status}</span>
                     {/if}
@@ -1258,6 +1341,17 @@
                       </button>
                     {:else}
                       <button
+                        class="inline-link"
+                        onclick={(e) => {
+                          e.stopPropagation();
+                          abrirMeta(k);
+                        }}
+                        title="Validade e escopo no provedor"
+                        aria-label="Validade e escopo de {k.alias}"
+                      >
+                        validade
+                      </button>
+                      <button
                         class="del-micro"
                         onclick={(e) => {
                           e.stopPropagation();
@@ -1284,6 +1378,9 @@
               <span class="meta-text {usageRefused(selectedKey) ? 'usage-refused' : ''}">
                 {usageLabel(selectedKey)}{usageRefused(selectedKey) ? " · o provedor recusou a chave" : ""}
               </span>
+            {/if}
+            {#if selectedKey?.aviso}
+              <span class="meta-text aviso-chave">⚠ {selectedKey.aviso}</span>
             {/if}
           </div>
         </div>
@@ -2249,6 +2346,7 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 8px;
     padding: 6px 8px;
     border-radius: 8px;
     cursor: pointer;
@@ -2270,6 +2368,9 @@
     align-items: center;
     gap: 7px;
     min-width: 0;
+    /* o nome da chave vence o espaço; quem encurta é a etiqueta do provedor */
+    flex-shrink: 0;
+    max-width: 55%;
   }
 
   .check-lime {
@@ -2312,7 +2413,7 @@
     display: flex;
     align-items: center;
     gap: 5px;
-    flex-shrink: 0;
+    min-width: 0;
   }
 
   .team-pill {
@@ -2328,6 +2429,10 @@
   .linked-tag {
     font-size: 10px;
     color: #60a5fa;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .del-micro {
@@ -2386,10 +2491,16 @@
     margin-top: 8px;
     padding-top: 6px;
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 7px;
     font-size: 11px;
     color: #71717a;
+  }
+
+  /* o aviso da chave ganha linha própria em vez de virar coluna estreita */
+  .col-footer-meta .aviso-chave {
+    flex-basis: 100%;
   }
 
   .meta-square {
@@ -2407,6 +2518,10 @@
   .usage-refused {
     font-size: 10px;
     color: #f87171;
+  }
+
+  .aviso-chave {
+    color: #fbbf24;
   }
 
   /* COLUNA DIREITA: AÇÕES DE ACESSO RÁPIDO */
