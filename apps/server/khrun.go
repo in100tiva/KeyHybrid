@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -9,12 +10,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
+	"os/signal"
+	"slices"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -24,6 +29,7 @@ const khDefaultGateway = "http://127.0.0.1:8090"
 func runCmd(args []string) int {
 	var pairs []string
 	var fdAliases []string
+	var proxyPairs []string
 	var namespace string
 	sep := false
 	i := 0
@@ -55,6 +61,14 @@ func runCmd(args []string) int {
 			fdAliases = append(fdAliases, args[i])
 		case strings.HasPrefix(a, "--fd="):
 			fdAliases = append(fdAliases, strings.TrimPrefix(a, "--fd="))
+		case a == "--proxy":
+			if i+1 >= len(args) {
+				return usoRun("falta valor para " + a)
+			}
+			i++
+			proxyPairs = append(proxyPairs, args[i])
+		case strings.HasPrefix(a, "--proxy="):
+			proxyPairs = append(proxyPairs, strings.TrimPrefix(a, "--proxy="))
 		default:
 			return usoRun("opção desconhecida: " + a)
 		}
@@ -100,17 +114,88 @@ func runCmd(args []string) int {
 		}
 	}
 
-	// O /reveal só aceita o token de revelação (#44) ou scoped token (kh_st_*) com escopo reveal
-	gw, token, code := gatewayComToken("kh run", revealTokenPath(), "token de revelação", khReiniciaServico)
-	if code != 0 {
-		return code
+	proxyURLs := map[string]string{} // variável da URL → alias[/caminho]
+	var proxyAliases []string
+	for _, p := range proxyPairs {
+		name, alvo, ok := strings.Cut(p, "=")
+		alias, caminho, _ := strings.Cut(alvo, "/")
+		if !ok || !envNameRe.MatchString(name) || !aliasRe.MatchString(alias) {
+			return usoRun("use --proxy NOME_URL=alias[/caminho]")
+		}
+		// mesmo alfabeto do namespace: sem .., // nem caractere que mude o destino
+		if norm, err := validateNamespace(caminho); err != nil || norm != caminho || strings.HasSuffix(alvo, "/") {
+			return usoRun("caminho inválido no --proxy: " + alvo)
+		}
+		if _, repetida := envNames[name]; repetida || proxyURLs[name] != "" {
+			return usoRun("variável repetida no --proxy: " + name)
+		}
+		// O gateway ignora a caixa: ANTH num -e, com anth no --proxy, seria revelado como a mesma chave
+		if !seen[alias] || slices.ContainsFunc(aliases, func(a string) bool { return a != alias && strings.EqualFold(a, alias) }) {
+			return usoRun("--proxy " + p + ": use -e NOME=" + alias + " (a variável da chave recebe o token do filho), com o alias escrito igual em todo -e e --fd")
+		}
+		proxyURLs[name] = alvo
+		if !slices.Contains(proxyAliases, alias) {
+			proxyAliases = append(proxyAliases, alias)
+		}
 	}
-	secrets, code := revealSecretsNamespace(os.Stderr, gw, token, namespace, aliases)
-	if code != 0 {
-		return code
+
+	// Confere o gateway do --proxy antes de revelar qualquer segredo
+	var gwProxy, tokenLocal string
+	if len(proxyAliases) > 0 {
+		var code int
+		if gwProxy, tokenLocal, code = gatewayDoProxy(namespace, proxyAliases); code != 0 {
+			return code
+		}
+	}
+
+	secrets := map[string]string{}
+	revelar := slices.DeleteFunc(slices.Clone(aliases), func(a string) bool { return slices.Contains(proxyAliases, a) })
+	if len(revelar) > 0 || len(proxyAliases) == 0 {
+		// O /reveal só aceita o token de revelação (#44) ou scoped token (kh_st_*) com escopo reveal
+		gw, token, code := gatewayComToken("kh run", revealTokenPath(), "token de revelação", khReiniciaServico)
+		if code != 0 {
+			return code
+		}
+		revelados, code := revealSecretsNamespace(os.Stderr, gw, token, namespace, revelar)
+		if code != 0 {
+			return code
+		}
+		maps.Copy(secrets, revelados)
 	}
 
 	env := os.Environ()
+	var sinais chan os.Signal
+	if len(proxyAliases) > 0 {
+		// O kh precisa sobreviver ao filho para revogar o token; sinal já ignorado (nohup) continua ignorado
+		sinais = make(chan os.Signal, 1)
+		signal.Notify(sinais, slices.DeleteFunc([]os.Signal{os.Interrupt, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT}, signal.Ignored)...)
+		defer signal.Stop(sinais)
+		// Com "| head" a escrita do kh passa a falhar com EPIPE; sem isto o SIGPIPE o mata antes de revogar
+		signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE)
+
+		id, tok, code := emitirTokenDoFilho(gwProxy, tokenLocal, namespace, proxyAliases)
+		if code != 0 {
+			return code
+		}
+		defer revogarTokenDoFilho(id)
+		for _, alias := range proxyAliases {
+			secrets[alias] = tok
+		}
+		env = slices.DeleteFunc(env, func(kv string) bool {
+			nome, _, _ := strings.Cut(kv, "=")
+			return slices.ContainsFunc([]string{"KH_TOKEN", "KEYHYBRID_TOKEN", "KEYHYBRID_FORCE_TOKEN"}, func(n string) bool { return strings.EqualFold(nome, n) }) // no Windows o os.Getenv ignora a caixa
+		})
+		for name, alvo := range proxyURLs {
+			env = append(env, name+"="+gwProxy+"/proxy/"+alvo)
+		}
+		// Sem isto o curl manda ao http_proxy, em claro, o token e o corpo da chamada ao gateway. "*" só é curinga sozinho (curl, Python): fica como está
+		for _, v := range []string{"no_proxy", "NO_PROXY"} {
+			if atual := cmp.Or(os.Getenv(v), os.Getenv("no_proxy"), os.Getenv("NO_PROXY")); atual != "*" {
+				env = append(env, v+"="+strings.TrimPrefix(atual+",127.0.0.1,localhost,::1", ","))
+			}
+		}
+	}
+
 	var masks [][]byte
 	for name, alias := range envNames {
 		val := secrets[alias]
@@ -148,10 +233,31 @@ func runCmd(args []string) int {
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = outWriter(os.Stdout, masks)
 	cmd.Stderr = outWriter(os.Stderr, masks)
-	runErr := cmd.Run()
+	if sinais != nil {
+		cmd.WaitDelay = 2 * time.Second // neto segurando a saída não prende o kh: 2 s depois do filho a saída fecha e o token é revogado. simplificação: o que o neto escrever depois se perde; aumentar o prazo se alguém precisar dessa saída
+		if len(sinais) > 0 {
+			return 130 // Ctrl-C ou TERM durante a emissão: o filho nem chega a rodar, e o token é revogado
+		}
+	}
+	runErr := cmd.Start()
+	if runErr == nil {
+		fim := make(chan error, 1)
+		go func() { fim <- cmd.Wait() }()
+		for esperando := true; esperando; {
+			select {
+			case runErr = <-fim:
+				esperando = false
+			case s := <-sinais:
+				// INT e QUIT o terminal já entrega ao filho; o HUP da queda do terminal vai só ao líder da sessão, que pode ser o kh. simplificação: TERM ou HUP mandado ao grupo chega 2 vezes; adiar o repasse se atrapalhar
+				if s == syscall.SIGTERM || s == syscall.SIGHUP {
+					_ = cmd.Process.Signal(s)
+				}
+			}
+		}
+	}
 	flushMask(cmd.Stdout)
 	flushMask(cmd.Stderr)
-	if runErr == nil {
+	if runErr == nil || errors.Is(runErr, syscall.EPIPE) || errors.Is(runErr, exec.ErrWaitDelay) { // o filho saiu com 0 e quem lia a saída fechou antes, ou um neto ainda a segurava
 		return 0
 	}
 	var ee *exec.ExitError
@@ -167,8 +273,73 @@ func runCmd(args []string) int {
 
 func usoRun(motivo string) int {
 	fmt.Fprintln(os.Stderr, "kh run:", motivo)
-	fmt.Fprintln(os.Stderr, "uso: kh run [-n namespace] [-e NOME=alias]... [--fd [NOME=]alias]... -- comando [args]")
+	fmt.Fprintln(os.Stderr, "uso: kh run [-n namespace] [-e NOME=alias]... [--fd [NOME=]alias]... [--proxy NOME_URL=alias[/caminho]]... -- comando [args]")
 	return 2
+}
+
+// gatewayDoProxy confere, antes de revelar ou emitir qualquer coisa, se o --proxy pode rodar
+func gatewayDoProxy(namespace string, aliases []string) (gw, token string, code int) {
+	if err := naoDespejavel(); err != nil {
+		fmt.Fprintln(os.Stderr, "kh run: não foi possível proteger o processo do kh:", err)
+		return "", "", 1
+	}
+	gw, token, code = gatewayAndToken("kh run")
+	if code != 0 {
+		return "", "", code
+	}
+	if !strings.HasPrefix(strings.ToLower(gw), "http://") {
+		fmt.Fprintln(os.Stderr, "kh run: --proxy exige KH_GATEWAY http:// em loopback; o comando filho não fala unix:// nem mTLS")
+		return "", "", 2
+	}
+	if strings.HasPrefix(token, scopedTokenPrefix) {
+		fmt.Fprintln(os.Stderr, "kh run: --proxy emite o token do filho com o token local, e KH_TOKEN/KEYHYBRID_TOKEN tem um kh_st_. Com um kh_st_ de escopo proxy, defina você mesmo a URL (<gateway>/proxy/<alias>) e a variável da chave")
+		return "", "", 2
+	}
+	itens := listAliases(khClientForGateway(gw), gw)
+	if itens == nil {
+		fmt.Fprintln(os.Stderr, "kh run: não conferi o tipo das chaves do --proxy; o gateway confere em cada chamada")
+		return gw, token, 0
+	}
+	for _, alias := range aliases {
+		if !slices.ContainsFunc(itens, func(it khListItem) bool {
+			return it.Kind == "service" && strings.EqualFold(it.Alias, alias) && strings.EqualFold(it.Namespace, namespace)
+		}) {
+			fmt.Fprintf(os.Stderr, "kh run: --proxy só atende chave de serviço, e %q não é uma no namespace %q; para IA use o /v1\n", alias, namespace)
+			return "", "", 2
+		}
+	}
+	return gw, token, 0
+}
+
+func emitirTokenDoFilho(gw, token, namespace string, aliases []string) (id, filho string, code int) {
+	status, corpo, err := postarToken(gw, token, "", map[string]any{
+		"name":       fmt.Sprintf("kh run --proxy (pid %d)", os.Getpid()),
+		"scopes":     []string{"proxy"},
+		"namespaces": []string{namespace},
+		"aliases":    aliases,
+		// simplificação: filho que passa de 24 h recebe 401 (token expirado); trocar por renovação se alguém pedir
+		"expires_at": time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339),
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "kh run: KeyHybrid não está respondendo em %s. %s\n", gw, khSobeServico)
+		return "", "", 1
+	}
+	var criado struct{ ID, Token string }
+	if status != http.StatusCreated || json.Unmarshal(corpo, &criado) != nil || criado.ID == "" || !strings.HasPrefix(criado.Token, scopedTokenPrefix) {
+		fmt.Fprintf(os.Stderr, "kh run: o gateway não emitiu o token do filho (HTTP %d)\n", status)
+		return "", "", 1
+	}
+	return criado.ID, criado.Token, 0
+}
+
+// Relê a credencial: o token local muda quando o gateway reinicia com o filho no ar
+func revogarTokenDoFilho(id string) {
+	if gw, token, code := gatewayAndToken("kh run"); code == 0 {
+		if status, _, err := revogarToken(gw, token, id); err == nil && status == http.StatusOK {
+			return
+		}
+	}
+	fmt.Fprintf(os.Stderr, "kh run: o token do filho não foi revogado e vale por até 24 h; revogue com: kh token revoke %s\n", id)
 }
 
 // KH_GATEWAY e o token local do proxy, usados pelo kh list e kh token
@@ -349,7 +520,11 @@ func revealSecretsNamespace(w io.Writer, gw, token, namespace string, aliases []
 		fmt.Fprintln(w, "kh run: alias não cadastrado:", strings.Join(out.Missing, ", "))
 		// nil = listagem falhou (não afirma nada); vazio = cofre sem alias
 		if cad := listAliases(client, baseURL); len(cad) > 0 {
-			fmt.Fprintln(w, "  cadastrados:", strings.Join(cad, ", "))
+			nomes := make([]string, 0, len(cad))
+			for _, it := range cad {
+				nomes = append(nomes, it.Alias)
+			}
+			fmt.Fprintln(w, "  cadastrados:", strings.Join(nomes, ", "))
 		} else if cad != nil {
 			fmt.Fprintln(w, "  nenhum alias cadastrado")
 		}
@@ -364,24 +539,18 @@ func revealSecretsNamespace(w io.Writer, gw, token, namespace string, aliases []
 	}
 }
 
-// Só os nomes dos aliases, sem token: a listagem não precisa dele e nada além do alias é lido
-func listAliases(client *http.Client, gw string) []string {
+// Sem token: a listagem pública basta (alias, tipo e namespace). nil = a listagem falhou
+func listAliases(client *http.Client, gw string) []khListItem {
 	resp, err := client.Get(gw + "/api/keyhybrid/keys")
 	if err != nil {
 		return nil
 	}
 	defer resp.Body.Close()
-	var keys []struct {
-		Alias string `json:"alias"`
-	}
+	keys := []khListItem{}
 	if resp.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&keys) != nil {
 		return nil
 	}
-	out := make([]string, 0, len(keys))
-	for _, k := range keys {
-		out = append(out, k.Alias)
-	}
-	return out
+	return keys
 }
 
 func isTerminal(f *os.File) bool {
