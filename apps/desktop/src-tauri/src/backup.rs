@@ -296,7 +296,14 @@ fn montar_comando(
         let mut cmd = Command::new("/usr/bin/pkexec");
         cmd.arg("--disable-internal-agent")
             .arg(bin)
-            .args(args.iter().map(|a| a.trim_start_matches("vault-")));
+            // só o subcomando perde o prefixo: o kh-vault recebe dump/apply, o resto segue intacto
+            .args(args.iter().enumerate().map(|(i, a)| {
+                if i == 0 {
+                    a.trim_start_matches("vault-")
+                } else {
+                    a
+                }
+            }));
         return Ok((cmd, None));
     }
     let token = reveal_token(home)?;
