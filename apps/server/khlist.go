@@ -11,7 +11,7 @@ import (
 	"text/tabwriter"
 )
 
-// Só o que o agente precisa para montar o kh run: nunca segredo, máscara, base_url nem cabeçalho
+// Só o que o agente precisa para montar o kh run e ver a validade: nunca segredo, máscara, base_url, cabeçalho nem escopo do provedor
 type khListItem struct {
 	Alias        string `json:"alias"`
 	Kind         string `json:"kind"`
@@ -19,6 +19,8 @@ type khListItem struct {
 	DefaultModel string `json:"default_model"`
 	// sempre presente: null com gateway anterior ao #87 ou quando o gateway não aceitou o token
 	DiasSemUso *int   `json:"dias_sem_uso"`
+	ExpiraEm   string `json:"expira_em"`
+	Aviso      string `json:"aviso"`
 	Namespace  string `json:"namespace,omitempty"`
 }
 
@@ -95,9 +97,9 @@ func listCmd(args []string, out io.Writer) int {
 	}
 	tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
 	if hasAnyNS {
-		fmt.Fprintln(tw, "NAMESPACE\tALIAS\tTIPO\tPROVEDOR\tMODELO PADRÃO")
+		fmt.Fprintln(tw, "NAMESPACE\tALIAS\tTIPO\tPROVEDOR\tMODELO PADRÃO\tAVISO")
 	} else {
-		fmt.Fprintln(tw, "ALIAS\tTIPO\tPROVEDOR\tMODELO PADRÃO")
+		fmt.Fprintln(tw, "ALIAS\tTIPO\tPROVEDOR\tMODELO PADRÃO\tAVISO")
 	}
 	for _, it := range items {
 		tipo, modelo := "IA", it.DefaultModel
@@ -112,9 +114,9 @@ func listCmd(args []string, out io.Writer) int {
 			if ns == "" {
 				ns = "-"
 			}
-			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", ns, it.Alias, tipo, it.Provider, modelo)
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", ns, it.Alias, tipo, it.Provider, modelo, it.Aviso)
 		} else {
-			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", it.Alias, tipo, it.Provider, modelo)
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", it.Alias, tipo, it.Provider, modelo, it.Aviso)
 		}
 	}
 	_ = tw.Flush()
