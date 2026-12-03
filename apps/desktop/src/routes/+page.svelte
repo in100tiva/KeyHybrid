@@ -2346,6 +2346,7 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 8px;
     padding: 6px 8px;
     border-radius: 8px;
     cursor: pointer;
@@ -2367,6 +2368,9 @@
     align-items: center;
     gap: 7px;
     min-width: 0;
+    /* o nome da chave vence o espaço; quem encurta é a etiqueta do provedor */
+    flex-shrink: 0;
+    max-width: 55%;
   }
 
   .check-lime {
@@ -2409,7 +2413,7 @@
     display: flex;
     align-items: center;
     gap: 5px;
-    flex-shrink: 0;
+    min-width: 0;
   }
 
   .team-pill {
@@ -2425,6 +2429,10 @@
   .linked-tag {
     font-size: 10px;
     color: #60a5fa;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .del-micro {
@@ -2483,10 +2491,16 @@
     margin-top: 8px;
     padding-top: 6px;
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 7px;
     font-size: 11px;
     color: #71717a;
+  }
+
+  /* o aviso da chave ganha linha própria em vez de virar coluna estreita */
+  .col-footer-meta .aviso-chave {
+    flex-basis: 100%;
   }
 
   .meta-square {
