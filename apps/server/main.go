@@ -1349,7 +1349,7 @@ func main() {
 			func(p string, h func(*core.RequestEvent) error) { e.Router.POST(p, h) },
 			func(p string, h func(*core.RequestEvent) error) { e.Router.DELETE(p, h) },
 		)
-		bindAuditRoutes(app, cliToken, func(p string, h func(*core.RequestEvent) error) { e.Router.GET(p, h) })
+		bindAuditRoutes(app, cliToken, revealToken, func(p string, h func(*core.RequestEvent) error) { e.Router.GET(p, h) })
 		e.Router.GET("/api/keyhybrid/events", eventsHandler(app, cliToken, cfg, broker))
 
 		// Proxy de chave de serviço: o cliente chama /proxy/<alias>/... e a chave entra só no cabeçalho

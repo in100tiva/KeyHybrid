@@ -55,7 +55,7 @@ func fullTestServer(t *testing.T, app core.App, cfg ServerConfig, broker *secret
 		func(p string, h func(*core.RequestEvent) error) { r.POST(p, h) },
 		func(p string, h func(*core.RequestEvent) error) { r.DELETE(p, h) },
 	)
-	bindAuditRoutes(app, cliTok, func(p string, h func(*core.RequestEvent) error) { r.GET(p, h) })
+	bindAuditRoutes(app, cliTok, revTok, func(p string, h func(*core.RequestEvent) error) { r.GET(p, h) })
 	r.GET("/api/keyhybrid/events", eventsHandler(app, cliTok, cfg, broker))
 	r.Any("/proxy/{alias}/{path...}", proxyServiceHandler(app, cliTok))
 	r.POST("/api/keyhybrid/reveal", revealHandlerWithConfig(app, revTok, cfg))
