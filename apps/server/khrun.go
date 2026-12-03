@@ -161,6 +161,12 @@ func runCmd(args []string) int {
 			return code
 		}
 		maps.Copy(secrets, revelados)
+		// Só com gateway http:// (o único que o --proxy aceita) e sem KH_TOKEN/KEYHYBRID_TOKEN, que podem apontar para outro gateway: o token local do arquivo não vai para ele
+		if len(revelar) > 0 && strings.HasPrefix(strings.ToLower(gw), "http://") && strings.TrimSpace(os.Getenv("KH_TOKEN")) == "" && strings.TrimSpace(os.Getenv("KEYHYBRID_TOKEN")) == "" {
+			if local, err := os.ReadFile(cliTokenPath()); err == nil {
+				avisarProxy(os.Stderr, listAliases(khClientForGateway(gw), khHTTPBaseURL(gw), strings.TrimSpace(string(local))), namespace, revelar)
+			}
+		}
 	}
 
 	env := os.Environ()
@@ -295,7 +301,7 @@ func gatewayDoProxy(namespace string, aliases []string) (gw, token string, code 
 		fmt.Fprintln(os.Stderr, "kh run: --proxy emite o token do filho com o token local, e KH_TOKEN/KEYHYBRID_TOKEN tem um kh_st_. Com um kh_st_ de escopo proxy, defina você mesmo a URL (<gateway>/proxy/<alias>) e a variável da chave")
 		return "", "", 2
 	}
-	itens := listAliases(khClientForGateway(gw), gw)
+	itens := listAliases(khClientForGateway(gw), gw, "")
 	if itens == nil {
 		fmt.Fprintln(os.Stderr, "kh run: não conferi o tipo das chaves do --proxy; o gateway confere em cada chamada")
 		return gw, token, 0
@@ -420,6 +426,10 @@ func khClientForGateway(gw string) *http.Client {
 		IdleConnTimeout:     30 * time.Second,
 		TLSHandshakeTimeout: 10 * time.Second,
 	}
+	// http:// só passa em loopback e unix:// é local: nunca por proxy. O Go só pula o proxy para "localhost" em minúsculas, e http://LOCALHOST passa no hostAllowed
+	if g := strings.ToLower(strings.TrimSpace(gw)); strings.HasPrefix(g, "http://") || strings.HasPrefix(g, "unix://") {
+		tr.Proxy = nil
+	}
 
 	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(gw)), "unix://") {
 		sockPath := strings.TrimPrefix(strings.TrimSpace(gw), "unix://")
@@ -519,7 +529,7 @@ func revealSecretsNamespace(w io.Writer, gw, token, namespace string, aliases []
 		_ = json.Unmarshal(raw, &out)
 		fmt.Fprintln(w, "kh run: alias não cadastrado:", strings.Join(out.Missing, ", "))
 		// nil = listagem falhou (não afirma nada); vazio = cofre sem alias
-		if cad := listAliases(client, baseURL); len(cad) > 0 {
+		if cad := listAliases(client, baseURL, ""); len(cad) > 0 {
 			nomes := make([]string, 0, len(cad))
 			for _, it := range cad {
 				nomes = append(nomes, it.Alias)
@@ -539,9 +549,16 @@ func revealSecretsNamespace(w io.Writer, gw, token, namespace string, aliases []
 	}
 }
 
-// Sem token: a listagem pública basta (alias, tipo e namespace). nil = a listagem falhou
-func listAliases(client *http.Client, gw string) []khListItem {
-	resp, err := client.Get(gw + "/api/keyhybrid/keys")
+// Sem token, a listagem pública basta (alias, tipo e namespace); com o token local vem também o provedor. nil = a listagem falhou
+func listAliases(client *http.Client, gw, token string) []khListItem {
+	req, err := http.NewRequest(http.MethodGet, gw+"/api/keyhybrid/keys", nil)
+	if err != nil {
+		return nil
+	}
+	if token != "" {
+		req.Header.Set("X-KeyHybrid-Token", token)
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil
 	}
@@ -551,6 +568,21 @@ func listAliases(client *http.Client, gw string) []khListItem {
 		return nil
 	}
 	return keys
+}
+
+// CLIs sem variável de URL base (docs/USAGE.md, seção kh run --proxy): para elas o aviso não ajuda
+var provedoresSoKhRun = []string{"github", "vercel"}
+
+// Avisa, sem mudar o resultado, cada chave de serviço revelada que poderia ir pelo --proxy. Provedor vazio = listagem sem o token local: não avisa
+func avisarProxy(w io.Writer, itens []khListItem, namespace string, revelar []string) {
+	for _, a := range revelar {
+		if slices.ContainsFunc(itens, func(it khListItem) bool {
+			return it.Kind == "service" && it.Provider != "" && !slices.Contains(provedoresSoKhRun, it.Provider) &&
+				strings.EqualFold(it.Alias, a) && strings.EqualFold(it.Namespace, namespace)
+		}) {
+			fmt.Fprintf(w, "kh run: aviso: %s é chave de serviço e o segredo foi entregue ao comando; se a CLI aceita trocar a URL base, acrescente --proxy NOME_URL=%s e ela recebe um token de 24 h no lugar do segredo (docs/USAGE.md, seção kh run --proxy)\n", a, a)
+		}
+	}
 }
 
 func isTerminal(f *os.File) bool {

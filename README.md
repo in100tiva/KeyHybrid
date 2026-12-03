@@ -129,6 +129,8 @@ curl http://127.0.0.1:8090/v1/chat/completions \
 
 Chaves de serviço (Vercel, Supabase, GitHub), `kh run`, `kh list` e limitações conhecidas: **[docs/USAGE.md](docs/USAGE.md)**.
 
+Agentes: prefira `/proxy` → `/v1` → `kh run --proxy` → `kh run` (só no último o segredo entra no processo); tabela por provedor em **[docs/USAGE.md](docs/USAGE.md#kh-run---proxy)**.
+
 ## Rodar com Docker
 
 O gateway é publicado como imagem pública no GHCR e roda como usuário não-root, com todo o estado em `/data`.
