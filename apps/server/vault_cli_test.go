@@ -74,6 +74,13 @@ func entradaServico(alias, secret string) vaultEntry {
 	return vaultEntry{Alias: alias, Provider: "outro", Kind: "service", Secret: secret, BaseURL: "https://api.exemplo.com/v1", AuthHeader: "X-Chave"}
 }
 
+// comMeta devolve uma IA de teste com validade e escopo do provedor informados (o segredo é o que o teste vigia)
+func comMeta(alias, expira, escopo string) vaultEntry {
+	e := entradaIA(alias, "segredo-sensivel-999", false)
+	e.ExpiraEm, e.EscopoProvedor = expira, escopo
+	return e
+}
+
 // Transporte que falha o teste se qualquer requisição sair da máquina
 type rtBloqueado struct{ t *testing.T }
 
@@ -84,7 +91,9 @@ func (r rtBloqueado) RoundTrip(req *http.Request) (*http.Response, error) {
 
 func TestVaultIdaEVolta(t *testing.T) {
 	appA := abrirVaultEm(t, t.TempDir())
-	aplicar(t, appA, "replace", entradaIA("Minha-IA", segredoIA, true), entradaServico("API-Clientes", "segredo-svc-123456"))
+	comMetaIA := entradaIA("Minha-IA", segredoIA, true)
+	comMetaIA.ExpiraEm, comMetaIA.EscopoProvedor = "2027-03-01", "gpt-4o escopo de teste"
+	aplicar(t, appA, "replace", comMetaIA, entradaServico("API-Clientes", "segredo-svc-123456"))
 	docA, err := dumpVault(appA)
 	if err != nil {
 		t.Fatalf("dumpVault A: %v", err)
@@ -95,6 +104,9 @@ func TestVaultIdaEVolta(t *testing.T) {
 	aplicar(t, appB, "replace", docA.Entries...)
 	if jsonB := dumpJSON(t, appB); jsonB != jsonA {
 		t.Fatalf("dump B difere do dump A:\nA=%s\nB=%s", jsonA, jsonB)
+	}
+	if m := porAlias(t, appB)["Minha-IA"]; m.ExpiraEm != "2027-03-01" || m.EscopoProvedor != "gpt-4o escopo de teste" {
+		t.Fatalf("validade ou escopo não voltaram na restauração: %+v", m)
 	}
 }
 
@@ -179,6 +191,11 @@ func TestVaultValidacaoNaoGravaNada(t *testing.T) {
 			{Alias: "svc-http", Kind: "service", Secret: "segredo-sensivel-999", BaseURL: "http://api.exemplo.com/v1"},
 		}},
 		{"alias duplicado", []vaultEntry{entradaIA("Dup", s, false), entradaIA("dup", s, false)}},
+		{"validade fora do AAAA-MM-DD", []vaultEntry{entradaIA("ok", s, false), comMeta("datada", "31/12/2027", "")}},
+		{"validade inválida", []vaultEntry{entradaIA("ok", s, false), {Alias: "venc", Provider: "openrouter", Kind: "ai", Secret: s, ExpiraEm: "amanhã"}}},
+		{"escopo com a própria chave", []vaultEntry{entradaIA("ok", s, false), comMeta("escopo-chave", "", "usa segredo-sensivel-999 aqui")}},
+		{"escopo com o segredo", []vaultEntry{entradaIA("ok", s, false), {Alias: "esc", Provider: "openrouter", Kind: "ai", Secret: "segredo-sensivel-999", EscopoProvedor: "usa segredo-sensivel-999"}}},
+		{"escopo com caractere de controle", []vaultEntry{entradaIA("ok", s, false), comMeta("controle", "", "x\x1b[31m")}},
 		{"segredo já cifrado", []vaultEntry{entradaIA("ok", s, false), entradaIA("cifrada", "enc:v1:segredo-sensivel-999", false)}},
 	}
 	for _, c := range casos {

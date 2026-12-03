@@ -80,6 +80,11 @@ type KeySafeView struct {
 	LastStatus int    `json:"last_status,omitempty"`
 	// Dias desde o último uso persistido ou a última gravação da chave, o que for mais recente (#87)
 	DiasSemUso *int `json:"dias_sem_uso,omitempty"`
+	// Validade e escopo DO PROVEDOR (#87): só informativos, o gateway não recusa por eles.
+	// Não são os scopes/expires_at dos tokens kh_st_.
+	ExpiraEm       string `json:"expira_em"`
+	EscopoProvedor string `json:"escopo_provedor,omitempty"`
+	Aviso          string `json:"aviso,omitempty"`
 }
 
 // O que a listagem mostra sem token: provider, base_url e auth_header dariam
@@ -188,9 +193,13 @@ func keyView(rec *core.Record) KeySafeView {
 	if u, ok := lastUsage(v.Alias); ok {
 		v.LastUsedAt, v.LastStatus = u.at.Format(time.RFC3339), u.status
 	}
-	if d, ok := diasSemUso(rec, time.Now()); ok {
+	agora := time.Now()
+	if d, ok := diasSemUso(rec, agora); ok {
 		v.DiasSemUso = &d
 	}
+	v.ExpiraEm = rec.GetString("expira_em")
+	v.EscopoProvedor = rec.GetString("escopo_provedor")
+	v.Aviso = avisoDaChave(v.ExpiraEm, v.DiasSemUso, agora)
 	if kind == "service" {
 		v.BaseURL = rec.GetString("base_url")
 		if eh := getRecordStringMap(rec, "extra_headers"); len(eh) > 0 {
@@ -633,6 +642,12 @@ func vincularBootstrapVaultKeys(app core.App) {
 			collection.Fields.Add(&core.TextField{
 				Name: "ultimo_uso_em", // RFC3339 UTC, interno: sai na API só como dias_sem_uso
 			})
+			collection.Fields.Add(&core.TextField{
+				Name: "expira_em", // AAAA-MM-DD, informativo: a validade do provedor, o gateway não recusa por ela (#87)
+			})
+			collection.Fields.Add(&core.TextField{
+				Name: "escopo_provedor", // texto livre, informativo; nunca sai com o token sem autorização (#87)
+			})
 
 			collection.AddIndex("idx_vault_namespace_alias", true, "LOWER(namespace), LOWER(alias)", "")
 
@@ -647,7 +662,7 @@ func vincularBootstrapVaultKeys(app core.App) {
 					col.Fields.RemoveByName("masked_key")
 					changed = true
 				}
-				for _, name := range []string{"kind", "auth_header", "auth_prefix", "namespace", "updated_at"} {
+				for _, name := range []string{"kind", "auth_header", "auth_prefix", "namespace", "updated_at", "expira_em", "escopo_provedor"} {
 					if col.Fields.GetByName(name) == nil {
 						col.Fields.Add(&core.TextField{Name: name})
 						changed = true
@@ -2121,6 +2136,70 @@ func registrarRotasDeChavesWithConfig(r *router.Router[*core.RequestEvent], app 
 
 		recordAudit(app, evt, actor, tokenIDOf(scopedTok), "keys.activate", target.GetString("namespace"), target.GetString("alias"), http.StatusOK)
 		return evt.JSON(http.StatusOK, map[string]any{"status": "activated", "id": target.Id, "alias": target.GetString("alias")})
+	})
+
+	// Validade e escopo da chave no provedor (#87), sem reenviar o segredo. Só campos informativos: campo que
+	// restringe ou libera uso (programa permitido, aprovação) não entra aqui, porque esta rota aceita o .cli.token
+	r.POST("/api/keyhybrid/keys/{id}/meta", func(evt *core.RequestEvent) error {
+		actor, scopedTok, st, errMsg := authorizeRequest(app, evt.Request, cliToken, "", true, "write")
+		if st != 0 {
+			recordAudit(app, evt, actor, tokenIDOf(scopedTok), "keys.meta", "", "", st)
+			if st == http.StatusTooManyRequests {
+				return evt.Error(http.StatusTooManyRequests, errMsg, nil)
+			}
+			if st == http.StatusForbidden {
+				return evt.ForbiddenError(errMsg, nil)
+			}
+			return evt.UnauthorizedError("Token local inválido", nil)
+		}
+
+		evt.Request.Body = http.MaxBytesReader(evt.Response, evt.Request.Body, 1<<20)
+		var req struct {
+			ExpiraEm       string `json:"expira_em"`
+			EscopoProvedor string `json:"escopo_provedor"`
+		}
+		if err := evt.BindBody(&req); err != nil {
+			return evt.BadRequestError("Dados inválidos", err)
+		}
+		target, err := app.FindRecordById("vault_keys", evt.Request.PathValue("id"))
+		if err != nil {
+			return evt.NotFoundError("Chave não encontrada", err)
+		}
+		if scopedTok != nil && !scopedTok.Allows("write", target.GetString("namespace"), target.GetString("alias")) {
+			recordAudit(app, evt, actor, scopedTok.ID, "keys.meta", target.GetString("namespace"), target.GetString("alias"), http.StatusForbidden)
+			return evt.ForbiddenError("Token sem permissão para editar esta chave", nil)
+		}
+		// sem as colunas o Save volta nil sem gravar (como no marcarUso): falha alto em vez de responder 200
+		if target.Collection().Fields.GetByName("expira_em") == nil || target.Collection().Fields.GetByName("escopo_provedor") == nil {
+			recordAudit(app, evt, actor, tokenIDOf(scopedTok), "keys.meta", target.GetString("namespace"), target.GetString("alias"), http.StatusInternalServerError)
+			return evt.InternalServerError("Cofre sem as colunas de validade; reinicie o KeyHybrid", nil)
+		}
+		// Limite por chave: sem ele a recusa por "contém a chave" testa palpites em massa com o token local, que não passa por limitador
+		if !globalTokenLimiter.allow("keys.meta:"+target.Id, 6, time.Now()) {
+			recordAudit(app, evt, actor, tokenIDOf(scopedTok), "keys.meta", target.GetString("namespace"), target.GetString("alias"), http.StatusTooManyRequests)
+			return evt.Error(http.StatusTooManyRequests, "Muitas edições desta chave; tente de novo em 1 minuto", nil)
+		}
+		// Não marca uso. Segredo que não decifra deixa a chave inutilizável: só a comparação é pulada
+		segredo, _ := decryptRecordSecret(target)
+		expira, escopo, err := validarMetaChave(req.ExpiraEm, req.EscopoProvedor, segredo)
+		if err != nil {
+			recordAudit(app, evt, actor, tokenIDOf(scopedTok), "keys.meta", target.GetString("namespace"), target.GetString("alias"), http.StatusBadRequest)
+			return evt.BadRequestError(err.Error(), nil)
+		}
+
+		// sem isto o Save regrava todas as colunas, inclusive o segredo de um registro lido antes de uma rotação
+		target.IgnoreUnchangedFields(true)
+		target.Set("expira_em", expira)
+		target.Set("escopo_provedor", escopo)
+		if err := app.Save(target); err != nil {
+			recordAudit(app, evt, actor, tokenIDOf(scopedTok), "keys.meta", target.GetString("namespace"), target.GetString("alias"), http.StatusInternalServerError)
+			return evt.InternalServerError("Falha ao gravar a validade da chave", err)
+		}
+
+		recordAudit(app, evt, actor, tokenIDOf(scopedTok), "keys.meta", target.GetString("namespace"), target.GetString("alias"), http.StatusOK)
+		// Resposta mínima, como a do /activate: kh_st_ só com write não lista, então não recebe máscara nem cabeçalhos
+		v := keyView(target)
+		return evt.JSON(http.StatusOK, map[string]any{"id": v.Id, "alias": v.Alias, "expira_em": v.ExpiraEm, "escopo_provedor": v.EscopoProvedor, "aviso": v.Aviso})
 	})
 
 	// Remover uma chave do cofre (dentro de transação DB)

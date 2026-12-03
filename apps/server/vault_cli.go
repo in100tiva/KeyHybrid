@@ -43,6 +43,9 @@ type vaultEntry struct {
 	Namespace    string            `json:"namespace,omitempty"`
 	Tags         []string          `json:"tags,omitempty"`
 	ExtraHeaders map[string]string `json:"extra_headers,omitempty"`
+	// Validade e escopo no provedor (#87): opcionais, só informativos
+	ExpiraEm       string `json:"expira_em,omitempty"`
+	EscopoProvedor string `json:"escopo_provedor,omitempty"`
 }
 
 type applyReport struct {
@@ -60,6 +63,7 @@ type vaultItem struct {
 	tags                                                                                    []string
 	extraHeaders                                                                            map[string]string
 	ativa                                                                                   bool
+	expiraEm, escopoProvedor                                                                string
 }
 
 type vaultPlano struct {
@@ -107,19 +111,22 @@ func dumpVault(app core.App) (vaultDoc, error) {
 		}
 		secret := string(plain)
 		wipeBytes(plain)
+		// simplificação: ultimo_uso_em não vai no .khvault, a contagem de "sem uso" recomeça na restauração; levar o campo se o dono restaurar com frequência
 		entries = append(entries, vaultEntry{
-			Alias:        alias,
-			Provider:     r.GetString("provider"),
-			Kind:         r.GetString("kind"),
-			Secret:       secret,
-			BaseURL:      r.GetString("base_url"),
-			DefaultModel: r.GetString("default_model"),
-			Active:       r.GetBool("active"),
-			AuthHeader:   r.GetString("auth_header"),
-			AuthPrefix:   r.GetString("auth_prefix"),
-			Namespace:    r.GetString("namespace"),
-			Tags:         getRecordStringSlice(r, "tags"),
-			ExtraHeaders: getRecordStringMap(r, "extra_headers"),
+			Alias:          alias,
+			Provider:       r.GetString("provider"),
+			Kind:           r.GetString("kind"),
+			Secret:         secret,
+			BaseURL:        r.GetString("base_url"),
+			DefaultModel:   r.GetString("default_model"),
+			Active:         r.GetBool("active"),
+			AuthHeader:     r.GetString("auth_header"),
+			AuthPrefix:     r.GetString("auth_prefix"),
+			Namespace:      r.GetString("namespace"),
+			Tags:           getRecordStringSlice(r, "tags"),
+			ExtraHeaders:   getRecordStringMap(r, "extra_headers"),
+			ExpiraEm:       r.GetString("expira_em"),
+			EscopoProvedor: r.GetString("escopo_provedor"),
 		})
 	}
 	sort.SliceStable(entries, func(i, j int) bool {
@@ -154,24 +161,30 @@ func validarVaultEntries(entries []vaultEntry) ([]vaultItem, error) {
 		if err != nil {
 			return nil, fmt.Errorf("vault-apply: chave %q inválida: %v", e.Alias, err)
 		}
+		expira, escopo, err := validarMetaChave(e.ExpiraEm, e.EscopoProvedor, req.SecretKey)
+		if err != nil {
+			return nil, fmt.Errorf("vault-apply: chave %q inválida: %v", e.Alias, err)
+		}
 		chave := strings.ToLower(req.Namespace) + "\x00" + strings.ToLower(req.Alias)
 		if vistos[chave] {
 			return nil, fmt.Errorf("vault-apply: alias duplicado no documento: %q", req.Alias)
 		}
 		vistos[chave] = true
 		itens = append(itens, vaultItem{
-			alias:        req.Alias,
-			provider:     req.Provider,
-			kind:         req.Kind,
-			secret:       req.SecretKey,
-			baseURL:      baseURL,
-			defaultModel: req.DefaultModel,
-			authHeader:   authHeader,
-			authPrefix:   authPrefix,
-			namespace:    req.Namespace,
-			tags:         req.Tags,
-			extraHeaders: req.ExtraHeaders,
-			ativa:        e.Active,
+			alias:          req.Alias,
+			provider:       req.Provider,
+			kind:           req.Kind,
+			secret:         req.SecretKey,
+			baseURL:        baseURL,
+			defaultModel:   req.DefaultModel,
+			authHeader:     authHeader,
+			authPrefix:     authPrefix,
+			namespace:      req.Namespace,
+			tags:           req.Tags,
+			extraHeaders:   req.ExtraHeaders,
+			ativa:          e.Active,
+			expiraEm:       expira,
+			escopoProvedor: escopo,
 		})
 	}
 	return itens, nil
@@ -259,6 +272,9 @@ func applyVault(app core.App, doc vaultDoc, mode string, dryRun bool) (applyRepo
 		if err != nil {
 			return err
 		}
+		if col.Fields.GetByName("expira_em") == nil || col.Fields.GetByName("escopo_provedor") == nil {
+			return errors.New("vault-apply: cofre sem as colunas expira_em/escopo_provedor; reinicie o KeyHybrid para atualizar a coleção")
+		}
 		plano := planejarVault(recs, itens, mode)
 		for _, r := range plano.apagar {
 			if err := tx.Delete(r); err != nil {
@@ -292,6 +308,8 @@ func applyVault(app core.App, doc vaultDoc, mode string, dryRun bool) (applyRepo
 			if len(it.extraHeaders) > 0 {
 				rec.Set("extra_headers", it.extraHeaders)
 			}
+			rec.Set("expira_em", it.expiraEm)
+			rec.Set("escopo_provedor", it.escopoProvedor)
 			rec.Set("version", 1)
 			rec.Set("updated_at", now)
 			if err := tx.Save(rec); err != nil {
