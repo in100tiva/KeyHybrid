@@ -179,11 +179,21 @@ jobs:
       id-token: write
       attestations: write
     steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - name: Baixar binários e instaladores
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
           merge-multiple: true
+
+      # Serviço de sistema no Linux (#84): o instalador baixa estes arquivos e confere pelo SHA256SUMS.txt.
+      - name: Juntar arquivos do serviço de sistema
+        working-directory: apps/server
+        run: cp kh-vault keyhybrid-sistema.service io.github.in100tiva.keyhybrid.kh-vault.policy ../../dist/
 
       - name: Gerar checksums
         working-directory: dist
@@ -191,6 +201,7 @@ jobs:
           set -euo pipefail
           shopt -s nullglob  # pré-release: sem KeyHybrid_*
           sha256sum keyhybrid-server-* KeyHybrid_* > SHA256SUMS.txt
+          sha256sum kh-vault keyhybrid-sistema.service io.github.in100tiva.keyhybrid.kh-vault.policy >> SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       # Procedência assinada pelo GitHub (keyless, via OIDC) para cada binário.

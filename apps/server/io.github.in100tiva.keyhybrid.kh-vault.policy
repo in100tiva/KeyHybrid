@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>KeyHybrid</vendor>
+  <vendor_url>https://github.com/in100tiva/KeyHybrid</vendor_url>
+  <action id="io.github.in100tiva.keyhybrid.kh-vault">
+    <description>Exportar ou substituir as chaves do KeyHybrid</description>
+    <message>Exportar ou substituir TODAS as chaves do KeyHybrid para o programa que pediu. Só aprove se você acabou de clicar em Backup ou Restaurar no app.</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/lib/keyhybrid/kh-vault</annotate>
+  </action>
+</policyconfig>
