@@ -313,6 +313,8 @@ As mensagens vão para o stderr e nunca contêm segredo; o app mostra a última 
 
 ## Atualizar o KeyHybrid no Linux
 
+No modo serviço de sistema, atualize como em [Ativar pelo instalador](#ativar-pelo-instalador); os passos abaixo são do modo de usuário.
+
 O `install_linux.sh` deixa o gateway como serviço do usuário (`keyhybrid.service`). Com o serviço habilitado, o app e o `run_linux.sh` pedem ao systemd para subir o gateway, em vez de rodar um `keyhybrid-server` próprio. Para trocar o binário sem perder o token local nem o cofre:
 
 1. Faça um backup em **Backup → Fazer backup** (veja a seção acima).
@@ -328,7 +330,7 @@ O token local (`~/.keyhybrid/.cli.token`) é trocado a cada início do gateway, 
 
 ## Serviço de sistema
 
-Duas variáveis preparam o gateway para rodar como serviço de sistema, com um usuário próprio. Sem elas, nada muda: o modo de usuário continua como descrito acima. A release publica a unit de sistema e os arquivos de apoio; o instalador desse modo ainda não faz parte desta versão.
+Duas variáveis preparam o gateway para rodar como serviço de sistema, com um usuário próprio. Sem elas, nada muda: o modo de usuário continua como descrito acima. A release publica a unit de sistema e os arquivos de apoio; `./install_linux.sh --sistema --versao vX.Y.Z` baixa, confere e instala tudo, como em [Ativar pelo instalador](#ativar-pelo-instalador).
 
 - **`KEYHYBRID_REQUIRE_KEK=1`**: a chave mestra só existe selada por uma KEK externa, lida de `$CREDENTIALS_DIRECTORY/master.key` (`LoadCredentialEncrypted=` do systemd) ou de `KEYHYBRID_KEK_FD`. Com a variável ligada:
   - sem KEK, o gateway sai com um erro que cita `KEYHYBRID_REQUIRE_KEK` e não cria chave; nunca usa o chaveiro da sessão nem grava a chave em claro;
@@ -351,6 +353,23 @@ Os arquivos desse modo saem em cada release, cobertos pelo `SHA256SUMS.txt`, e t
 
 A unit atende na porta 8090 e também no socket `/run/keyhybrid/gateway.sock` (`0660`, grupo `keyhybrid-cli`), feito para o app desktop. O socket não separa o app de um agente com o seu usuário, que está no mesmo grupo. O `kh-vault` exporta e restaura o cofre do serviço e só roda como root (use o `pkexec`). Guarde a KEK em 64 caracteres hexadecimais: em bytes crus, o serviço sobe, mas o `kh-vault` pode não conseguir lê-la. Pré-requisitos e limites: [SECURITY.md](../SECURITY.md#serviço-de-sistema-linux).
 
+### Ativar pelo instalador
+
+Pré-requisitos: os de [SECURITY.md](../SECURITY.md#serviço-de-sistema-linux). Antes de começar, faça um backup em **Backup → Fazer backup** (o instalador só aceita `.khvault` com menos de 24 h) e feche os agentes. Rode num terminal aberto só para isso, num clone novo da tag (o comando está em [INSTALL.md](INSTALL.md)). Não apague a pasta do clone: o app do menu é compilado nela.
+
+- **Se a conferência falhar**, nada do cofre antigo é apagado e o instalador mostra o caminho de volta ao modo de usuário. Se você não digitar `apagar`, rode de novo antes de cadastrar ou trocar chaves no app: com uma chave nova no serviço, a conferência não bate mais.
+- **Não migram** os tokens escopados (`kh token`), a auditoria e o último uso. Para recriar um token com escopo `reveal` (ex.: Cais) sem que o token de revelação do serviço passe pelo seu usuário:
+
+  ```bash
+  sudo -u keyhybrid env -i PATH=/usr/bin:/bin KEYHYBRID_HOME=/var/lib/keyhybrid KEYHYBRID_CLI_TOKEN_FILE=/run/keyhybrid/cli.token \
+    sh -c 'cd / && exec /usr/local/lib/keyhybrid/keyhybrid-server token create --name cais --scopes reveal < /var/lib/keyhybrid/.keyhybrid/.reveal.token'
+  ```
+
+- **Rotacione no provedor** todas as chaves que já existiam antes da migração.
+- **Atualizar**: rode o mesmo comando com a tag nova, num clone novo dela. Não rode `./install_linux.sh` sem `--sistema` nesta máquina: ele religa o serviço de usuário.
+- **Nunca rode o `keyhybrid-server` como root** contra `/var/lib/keyhybrid`: o SQLite cria arquivos do root e o serviço não sobe mais. Use o `kh-vault` (pelo `pkexec`) ou `sudo -u keyhybrid`.
+- **KEK perdida** (TPM resetado, sistema reinstalado): o cofre do serviço só volta pelo `.khvault`.
+
 ## Limitações conhecidas
 
 - Um processo malicioso rodando com o seu usuário ainda pode ler a chave (no Linux, do chaveiro destravado da sessão).
@@ -359,3 +378,4 @@ A unit atende na porta 8090 e também no socket `/run/keyhybrid/gateway.sock` (`
 - A interface usa apenas `Authorization: Bearer`; cabeçalho customizado só pela API.
 - No Windows, `kh run` funciona via binário (`keyhybrid-server.exe run …`); o atalho `kh` é só Linux.
 - O cofre protege a chave em repouso e no uso por ferramentas externas — ele não isola o seu próprio usuário do sistema.
+- Na migração do modo de usuário para o serviço de sistema, os tokens escopados (`kh token`), a auditoria e o último uso não são levados: recrie os tokens depois da migração.

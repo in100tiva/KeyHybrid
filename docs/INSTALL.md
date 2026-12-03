@@ -129,6 +129,18 @@ Abra **KeyHybrid** pelo menu de aplicativos ou:
 
 Status do gateway: `systemctl --user status keyhybrid`.
 
+#### Serviço de sistema (opcional, Linux)
+
+Para o gateway rodar com um usuário próprio, em vez do seu, use um terminal aberto só para isso e um clone novo da tag, nunca a pasta de trabalho que um agente edita (parte do script roda como root):
+
+```bash
+git clone --depth 1 --branch vX.Y.Z https://github.com/in100tiva/KeyHybrid.git kh-vX.Y.Z
+cd kh-vX.Y.Z
+/usr/bin/bash ./install_linux.sh --sistema --versao vX.Y.Z
+```
+
+Troque `vX.Y.Z` pela versão da release. O instalador confere grupos, pastas do sistema, `sudo`, sessão (sem SSH), `ptrace_scope`, systemd e pnpm antes de mexer em qualquer coisa; baixa os arquivos da release, confere cada um pelo `SHA256SUMS.txt` e só então instala como root; sela a chave de criptografia (KEK) com `systemd-creds`. Se já existe cofre em `~/.keyhybrid`, ele pede um backup `.khvault` feito agora pelo app (com menos de 24 h), confere por ida e volta que o cofre do serviço bate com o antigo, e só apaga o cofre do home se você digitar `apagar`. Depois da migração, rotacione no provedor todas as chaves que já existiam. Ao fim, saia e entre de novo na sessão (grupo `keyhybrid-cli`). Sem `--sistema`, vale o que está acima. Passo a passo, o que não migra e como atualizar: [USAGE.md](USAGE.md#ativar-pelo-instalador). Pré-requisitos e limites: [SECURITY.md](../SECURITY.md#serviço-de-sistema-linux).
+
 ### 4. Gerar instalador nativo (`.deb` / `.AppImage` / `.rpm`)
 
 ```bash
