@@ -285,18 +285,56 @@ fn reveal_token(home: &Path) -> Result<Zeroizing<String>, String> {
     Ok(Zeroizing::new(tok.to_string()))
 }
 
-/// Roda o servidor Go com o mesmo KEYHYBRID_HOME do app e devolve o stdout
+/// Monta o subprocesso do cofre e o token da 1ª linha do stdin. O kh-vault (modo sistema) roda como
+/// root pelo pkexec e usa o token do serviço: o app não lê nem envia nenhum.
+fn montar_comando(
+    bin: &Path,
+    home: &Path,
+    args: &[&str],
+) -> Result<(Command, Option<Zeroizing<String>>), String> {
+    if bin == Path::new(crate::KH_VAULT) {
+        let mut cmd = Command::new("/usr/bin/pkexec");
+        cmd.arg("--disable-internal-agent")
+            .arg(bin)
+            .args(args.iter().map(|a| a.trim_start_matches("vault-")));
+        return Ok((cmd, None));
+    }
+    let token = reveal_token(home)?;
+    let mut cmd = Command::new(bin);
+    cmd.args(args).env("KEYHYBRID_HOME", home);
+    Ok((cmd, Some(token)))
+}
+
+/// O kh-vault não sai com 126 nem 127: esses códigos são do pkexec (cancelado; sem autorização ou erro dele)
+fn erro_pkexec(codigo: Option<i32>, stderr: &str) -> Option<String> {
+    match codigo {
+        Some(126) => Some(
+            "Cancelado: o backup e a restauração do serviço exigem a senha do sistema.".to_string(),
+        ),
+        Some(127) => {
+            // O motivo é a 1ª linha: a última costuma ser só "This incident has been reported."
+            let motivo = stderr
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("sem mensagem");
+            Some(format!(
+                "Sem autorização do sistema para acessar o cofre do serviço (pkexec): {motivo}"
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Roda o servidor Go (ou o kh-vault pelo pkexec, no modo sistema) e devolve o stdout
 fn run_server(
     bin: &Path,
     home: &Path,
     args: &[&str],
     stdin: Option<&[u8]>,
 ) -> Result<Zeroizing<Vec<u8>>, String> {
-    let token = reveal_token(home)?;
-    let mut cmd = Command::new(bin);
-    cmd.args(args)
-        .env("KEYHYBRID_HOME", home)
-        .stdin(Stdio::piped())
+    let (mut cmd, token) = montar_comando(bin, home, args)?;
+    let sistema = token.is_none();
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(target_os = "windows")]
@@ -304,16 +342,21 @@ fn run_server(
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
     }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Não foi possível iniciar o servidor do KeyHybrid: {e}"))?;
+    let mut child = cmd.spawn().map_err(|e| {
+        format!(
+            "Não foi possível iniciar {}: {e}",
+            cmd.get_program().to_string_lossy()
+        )
+    })?;
     let mut pipe = child.stdin.take();
     if let Some(p) = pipe.as_mut() {
-        // O filho pode recusar a entrada e fechar o pipe antes; o código de saída explica
-        let _ = p
-            .write_all(token.as_bytes())
-            .and_then(|_| p.write_all(b"\n"))
-            .and_then(|_| p.write_all(stdin.unwrap_or_default()));
+        // O filho pode recusar a entrada e fechar o pipe antes; o código de saída explica.
+        // Sem token (modo sistema) não há 1ª linha: só o conteúdo de stdin segue.
+        let cabecalho = match token.as_ref() {
+            Some(t) => p.write_all(t.as_bytes()).and_then(|_| p.write_all(b"\n")),
+            None => Ok(()),
+        };
+        let _ = cabecalho.and_then(|_| p.write_all(stdin.unwrap_or_default()));
     }
     drop(pipe);
     drop(token);
@@ -346,6 +389,9 @@ fn run_server(
         return Ok(stdout);
     }
     let stderr = String::from_utf8_lossy(&stderr_bytes);
+    if sistema && let Some(msg) = erro_pkexec(status.code(), &stderr) {
+        return Err(msg);
+    }
     if stderr.contains("unknown command") {
         return Err(ERR_SERVIDOR_ANTIGO.to_string());
     }
@@ -383,6 +429,9 @@ impl Runner for PathBuf {
 }
 
 fn server_bin() -> Result<PathBuf, String> {
+    if crate::modo_sistema() {
+        return Ok(PathBuf::from(crate::KH_VAULT));
+    }
     crate::find_server_bin()
         .ok_or_else(|| "Servidor do KeyHybrid não encontrado ao lado do app.".to_string())
 }
@@ -743,6 +792,62 @@ mod tests {
         assert_eq!(sem.err().unwrap(), ERR_SEM_TOKEN);
         com_token(&d);
         assert_eq!(reveal_token(&d).unwrap().as_str(), "tok-de-teste");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn comando_em_modo_sistema() {
+        // Nada é executado: o teste só olha programa, argumentos e token do Command montado
+        let d = tmp_dir("sistema");
+        let kh = Path::new(crate::KH_VAULT);
+        let texto = |cmd: &Command| -> Vec<String> {
+            cmd.get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        };
+
+        let (cmd, token) =
+            montar_comando(kh, &d, &["vault-apply", "--mode", "merge", "--dry-run"]).unwrap();
+        assert_eq!(cmd.get_program(), "/usr/bin/pkexec");
+        assert_eq!(
+            texto(&cmd),
+            [
+                "--disable-internal-agent",
+                crate::KH_VAULT,
+                "apply",
+                "--mode",
+                "merge",
+                "--dry-run"
+            ]
+        );
+        assert!(token.is_none());
+
+        let (dump, _) = montar_comando(kh, &d, &["vault-dump"]).unwrap();
+        assert_eq!(texto(&dump).last().map(String::as_str), Some("dump"));
+
+        // Outro binário segue o caminho de sempre: sem token, falha antes de montar o comando
+        let sem = montar_comando(Path::new("/nao/existe"), &d, &["vault-dump"]);
+        assert_eq!(sem.err().unwrap(), ERR_SEM_TOKEN);
+        com_token(&d);
+        let (outro, token) = montar_comando(Path::new("/nao/existe"), &d, &["vault-dump"]).unwrap();
+        assert_eq!(outro.get_program(), "/nao/existe");
+        assert_eq!(texto(&outro), ["vault-dump"]);
+        assert_eq!(token.unwrap().as_str(), "tok-de-teste");
+
+        // 126 e 127 têm mensagens próprias; os outros códigos seguem o fluxo normal
+        let negado = "Error executing command as another user: Not authorized\n\nThis incident has been reported.\n";
+        assert!(
+            erro_pkexec(Some(126), negado)
+                .unwrap()
+                .starts_with("Cancelado")
+        );
+        assert!(
+            erro_pkexec(Some(127), negado)
+                .unwrap()
+                .ends_with("Not authorized")
+        );
+        assert_eq!(erro_pkexec(Some(1), negado), None);
+        assert_eq!(erro_pkexec(None, negado), None);
         let _ = fs::remove_dir_all(&d);
     }
 

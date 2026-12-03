@@ -61,7 +61,24 @@ fn servico_systemd_habilitado(systemd_user_dir: &std::path::Path) -> bool {
         .exists()
 }
 
+/// Wrapper que só o root instala: a presença dele liga o modo serviço de sistema (#84)
+pub(crate) const KH_VAULT: &str = "/usr/local/lib/keyhybrid/kh-vault";
+
+/// Só "não existe" quer dizer modo usuário: um erro de leitura não pode levar o app de volta à porta 8090
+fn modo_sistema_em(kh_vault: &std::path::Path) -> bool {
+    cfg!(target_os = "linux") && kh_vault.try_exists().unwrap_or(true)
+}
+
+pub(crate) fn modo_sistema() -> bool {
+    modo_sistema_em(std::path::Path::new(KH_VAULT))
+}
+
 pub fn ensure_gateway_running() {
+    // Modo serviço de sistema: quem sobe o gateway é o systemd; um servidor próprio criaria um cofre vazio no home
+    if modo_sistema() {
+        return;
+    }
+
     let addr = "127.0.0.1:8090".parse().unwrap();
     if TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok() {
         return;
@@ -108,8 +125,38 @@ fn window_start_dragging(window: tauri::Window) {
     let _ = window.start_dragging();
 }
 
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn prctl(option: std::ffi::c_int, ...) -> std::ffi::c_int;
+}
+
+/// Nega a outro processo do mesmo usuário a leitura de /proc/<pid>/fd, por onde passa o cofre em claro no backup
+#[cfg(target_os = "linux")]
+fn desligar_dump() -> std::io::Result<()> {
+    const PR_SET_DUMPABLE: std::ffi::c_int = 4; // linux/prctl.h
+    let nao: std::ffi::c_ulong = 0;
+    // SAFETY: só muda um atributo do próprio processo, sem ponteiro
+    if unsafe { prctl(PR_SET_DUMPABLE, nao) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(target_os = "linux")]
+    {
+        if let Err(e) = desligar_dump() {
+            eprintln!(
+                "[KeyHybrid] Aviso: o processo do app continua legível por outros processos do usuário: {e}"
+            );
+        }
+        // O xdg-desktop-portal recusa processo não-dumpable: com esta variável, o seletor de arquivo do backup não abriria
+        // SAFETY: início do processo, antes de existir outra thread
+        unsafe { std::env::remove_var("GTK_USE_PORTAL") };
+    }
+
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
@@ -172,5 +219,32 @@ mod tests {
         fs::write(wants.join("keyhybrid.service"), "").unwrap();
         assert!(servico_systemd_habilitado(&dir));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detecta_modo_sistema_pelo_kh_vault() {
+        let mut r = [0u8; 8];
+        getrandom::fill(&mut r).unwrap();
+        let dir = std::env::temp_dir().join(format!("kh-vault-{:x}", u64::from_le_bytes(r)));
+        fs::create_dir_all(&dir).unwrap();
+        let wrapper = dir.join("kh-vault");
+        assert!(!super::modo_sistema_em(&wrapper));
+        fs::write(&wrapper, "").unwrap();
+        assert_eq!(super::modo_sistema_em(&wrapper), cfg!(target_os = "linux"));
+        // Arquivo no lugar da pasta: o stat falha com ENOTDIR, que não é "não existe"
+        assert_eq!(
+            super::modo_sistema_em(&wrapper.join("x")),
+            cfg!(target_os = "linux")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn processo_nao_dumpable() {
+        const PR_GET_DUMPABLE: std::ffi::c_int = 3;
+        super::desligar_dump().unwrap();
+        // SAFETY: consulta o atributo do próprio processo, sem ponteiro
+        assert_eq!(unsafe { super::prctl(PR_GET_DUMPABLE) }, 0);
     }
 }

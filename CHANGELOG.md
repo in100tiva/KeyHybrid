@@ -6,6 +6,14 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o 
 
 ## [Não publicado]
 
+### Adicionado
+
+- **App desktop no modo serviço de sistema** ([#84](https://github.com/in100tiva/KeyHybrid/issues/84)): com `/usr/local/lib/keyhybrid/kh-vault` instalado, o app fala com o gateway só pelo socket `/run/keyhybrid/gateway.sock`, lê o token de uso em `/run/keyhybrid/cli.token`, não sobe servidor próprio e faz backup e restauração por `pkexec`, com a senha do sistema. Sem esse arquivo, nada muda; o instalador do modo ainda não foi publicado.
+
+### Segurança
+
+- **App desktop não-dumpable no Linux** ([#84](https://github.com/in100tiva/KeyHybrid/issues/84)): outro processo do mesmo usuário, sem privilégio, não abre mais os descritores nem o ambiente do processo principal do app em `/proc`. Efeitos colaterais: `gdb` e `strace` no app só como root; e, como o `xdg-desktop-portal` recusa processo não-dumpable, o seletor de arquivo é sempre o do próprio GTK e o app não lê mais o tema claro/escuro do sistema pelo portal.
+
 ## [0.3.0] - 2026-12-02
 
 ### Adicionado
