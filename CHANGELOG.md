@@ -6,6 +6,10 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o 
 
 ## [Não publicado]
 
+### Adicionado
+
+- **`kh run --proxy NOME_URL=alias[/caminho]`** ([#85](https://github.com/in100tiva/KeyHybrid/issues/85)): o comando filho usa a chave de serviço sem receber o segredo. A variável da chave (`-e` ou `--fd`) leva um token escopado só com `proxy`, restrito aos aliases do `--proxy` e ao namespace do `-n`, com validade de 24 h e revogado no fim; `NOME_URL` leva a URL do alias no gateway. Os aliases fora do `--proxy` continuam sendo revelados.
+
 ## [0.3.0] - 2026-12-02
 
 ### Adicionado
