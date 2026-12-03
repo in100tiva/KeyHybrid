@@ -8,6 +8,7 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o 
 
 ### Adicionado
 
+- **`kh run --proxy NOME_URL=alias[/caminho]`** ([#85](https://github.com/in100tiva/KeyHybrid/issues/85)): o comando filho usa a chave de serviço sem receber o segredo. A variável da chave (`-e` ou `--fd`) leva um token escopado só com `proxy`, restrito aos aliases do `--proxy` e ao namespace do `-n`, com validade de 24 h e revogado no fim; `NOME_URL` leva a URL do alias no gateway. Os aliases fora do `--proxy` continuam sendo revelados.
 - **App desktop no modo serviço de sistema** ([#84](https://github.com/in100tiva/KeyHybrid/issues/84)): com `/usr/local/lib/keyhybrid/kh-vault` instalado, o app fala com o gateway só pelo socket `/run/keyhybrid/gateway.sock`, lê o token de uso em `/run/keyhybrid/cli.token`, não sobe servidor próprio e faz backup e restauração por `pkexec`, com a senha do sistema. Sem esse arquivo, nada muda; o instalador do modo ainda não foi publicado.
 
 ### Segurança

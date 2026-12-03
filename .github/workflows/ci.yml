@@ -50,6 +50,18 @@ jobs:
       - name: go test
         run: go test -race ./...
 
+      # Binário real com os uids do serviço de sistema (#84): trocar de uid exige root
+      - name: Separação de usuário
+        run: |
+          dir="$(mktemp -d)"
+          chmod 0755 "$dir" # os uids do teste não entram na pasta do runner
+          go build -tags no_ui -trimpath -o "$dir/keyhybrid-server" .
+          go test -c -tags no_ui -trimpath -o "$dir/server.test" .
+          sudo env KEYHYBRID_TESTE_SEPARACAO=1 KEYHYBRID_TESTE_BIN="$dir/keyhybrid-server" \
+            "$dir/server.test" -test.run '^TestSeparacaoDeUsuario$' -test.v -test.timeout 5m | tee "$dir/saida.txt"
+          # teste pulado, renomeado ou com falha não tem esta linha
+          grep -q '^--- PASS: TestSeparacaoDeUsuario ' "$dir/saida.txt"
+
       # Barra vulnerabilidade conhecida em código alcançável (Go e dependências).
       - name: govulncheck
         run: |
