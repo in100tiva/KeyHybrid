@@ -9,6 +9,7 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o 
 ### Adicionado
 
 - **`kh run --proxy NOME_URL=alias[/caminho]`** ([#85](https://github.com/in100tiva/KeyHybrid/issues/85)): o comando filho usa a chave de serviço sem receber o segredo. A variável da chave (`-e` ou `--fd`) leva um token escopado só com `proxy`, restrito aos aliases do `--proxy` e ao namespace do `-n`, com validade de 24 h e revogado no fim; `NOME_URL` leva a URL do alias no gateway. Os aliases fora do `--proxy` continuam sendo revelados.
+- **Arquivos do serviço de sistema na release** ([#84](https://github.com/in100tiva/KeyHybrid/issues/84)): a unit `keyhybrid-sistema.service` (usuário próprio, KEK obrigatória e socket do app em `/run/keyhybrid/gateway.sock`), o `kh-vault` (backup e restauração do cofre do serviço, pelo `pkexec`) e a action do polkit saem em cada release, cobertos pelo `SHA256SUMS.txt`. Esta versão não instala nem ativa nada disso.
 
 ## [0.3.0] - 2026-12-02
 

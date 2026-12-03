@@ -326,7 +326,7 @@ O token local (`~/.keyhybrid/.cli.token`) é trocado a cada início do gateway, 
 
 ## Serviço de sistema
 
-Duas variáveis preparam o gateway para rodar como serviço de sistema, com um usuário próprio. Sem elas, nada muda: o modo de usuário continua como descrito acima. A unit de sistema e o instalador desse modo ainda não fazem parte desta versão.
+Duas variáveis preparam o gateway para rodar como serviço de sistema, com um usuário próprio. Sem elas, nada muda: o modo de usuário continua como descrito acima. A release publica a unit de sistema e os arquivos de apoio; o instalador desse modo ainda não faz parte desta versão.
 
 - **`KEYHYBRID_REQUIRE_KEK=1`**: a chave mestra só existe selada por uma KEK externa, lida de `$CREDENTIALS_DIRECTORY/master.key` (`LoadCredentialEncrypted=` do systemd) ou de `KEYHYBRID_KEK_FD`. Com a variável ligada:
   - sem KEK, o gateway sai com um erro que cita `KEYHYBRID_REQUIRE_KEK` e não cria chave; nunca usa o chaveiro da sessão nem grava a chave em claro;
@@ -337,6 +337,17 @@ Duas variáveis preparam o gateway para rodar como serviço de sistema, com um u
 - **`KEYHYBRID_CLI_TOKEN_FILE=<caminho>`**: o token local (o do proxy e do `kh list`) passa a morar nesse caminho, no lugar de `$KEYHYBRID_HOME/.keyhybrid/.cli.token`. O caminho precisa ficar fora de `$KEYHYBRID_HOME` (ex.: `/run/keyhybrid/cli.token`): lá moram o token de revelação e a chave mestra selada, e o gateway substitui o arquivo apontado; um caminho dentro de `$KEYHYBRID_HOME/.keyhybrid` faz o gateway sair com erro. O gateway grava o arquivo com permissão `0640`, para o grupo do serviço ler (o grupo é o do processo do gateway, ou o do diretório se ele tiver setgid: use um grupo próprio do serviço, ex.: `Group=keyhybrid-cli` na unit); se não conseguir mudar a permissão, sai com erro. O diretório precisa existir, ser do usuário do serviço e deixar o grupo entrar sem gravar (ex.: `RuntimeDirectory=` com `RuntimeDirectoryMode=0750`); se ele não existir, o gateway sai com erro e não o cria. No Windows o `0640` não se aplica: o arquivo herda as permissões da pasta. Os comandos `kh` que usam o token local também leem desse caminho quando a variável está definida. O token de revelação não muda: continua `0600` em `$KEYHYBRID_HOME/.keyhybrid`.
 
 Com o gateway rodando como outro usuário, o token de revelação fica fora do alcance do seu usuário, e o `kh run` não lê o token de revelação do serviço: sai com `token de revelação ausente` ou, se sobrou o arquivo do modo de usuário, com `token recusado`. Para subir ou reiniciar o serviço de sistema: `sudo systemctl start keyhybrid.service` ou `sudo systemctl restart keyhybrid.service`.
+
+Os arquivos desse modo saem em cada release, cobertos pelo `SHA256SUMS.txt`, e têm lugar fixo, com dono `root` (o servidor e o `kh-vault` em `0755`, os outros dois em `0644`):
+
+| Arquivo da release | Onde fica |
+| --- | --- |
+| `keyhybrid-server-linux-amd64` ou `-arm64` | `/usr/local/lib/keyhybrid/keyhybrid-server` |
+| `kh-vault` | `/usr/local/lib/keyhybrid/kh-vault` |
+| `keyhybrid-sistema.service` | `/etc/systemd/system/keyhybrid.service` |
+| `io.github.in100tiva.keyhybrid.kh-vault.policy` | `/usr/share/polkit-1/actions/` |
+
+A unit atende na porta 8090 e também no socket `/run/keyhybrid/gateway.sock` (`0660`, grupo `keyhybrid-cli`), feito para o app desktop. O socket não separa o app de um agente com o seu usuário, que está no mesmo grupo. O `kh-vault` exporta e restaura o cofre do serviço e só roda como root (use o `pkexec`). Guarde a KEK em 64 caracteres hexadecimais: em bytes crus, o serviço sobe, mas o `kh-vault` pode não conseguir lê-la. Pré-requisitos e limites: [SECURITY.md](../SECURITY.md#serviço-de-sistema-linux).
 
 ## Limitações conhecidas
 
