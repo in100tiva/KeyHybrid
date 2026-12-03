@@ -58,7 +58,7 @@ func fullTestServer(t *testing.T, app core.App, cfg ServerConfig, broker *secret
 	bindAuditRoutes(app, cliTok, revTok, func(p string, h func(*core.RequestEvent) error) { r.GET(p, h) })
 	r.GET("/api/keyhybrid/events", eventsHandler(app, cliTok, cfg, broker))
 	r.Any("/proxy/{alias}/{path...}", proxyServiceHandler(app, cliTok))
-	r.POST("/api/keyhybrid/reveal", revealHandlerWithConfig(app, revTok, cfg))
+	r.POST("/api/keyhybrid/reveal", revealHandlerWithConfig(app, cliTok, revTok, cfg, novasAprovacoes()))
 	r.POST("/v1/chat/completions", proxyChatWithConfig(app, cliTok, cfg))
 	r.GET("/v1/models", func(evt *core.RequestEvent) error {
 		allRecords, _ := app.FindAllRecords("vault_keys")
