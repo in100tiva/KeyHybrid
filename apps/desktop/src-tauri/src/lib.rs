@@ -191,6 +191,7 @@ pub fn run() {
             gateway::save_vault_key,
             gateway::activate_vault_key,
             gateway::delete_vault_key,
+            gateway::update_vault_key_meta,
             backup::choose_backup_destination,
             backup::choose_backup_file,
             backup::backup_vault,
