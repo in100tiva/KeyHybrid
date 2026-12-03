@@ -1,0 +1,41 @@
+# Serviço de sistema (#84): vira /etc/systemd/system/keyhybrid.service, com o cofre fora do alcance do usuário do desktop
+[Unit]
+Description=KeyHybrid Gateway (serviço de sistema em 127.0.0.1:8090)
+
+[Service]
+User=keyhybrid
+# Grupo primário: /run/keyhybrid, o token de uso e o socket do app nascem com ele, sem chown no código
+Group=keyhybrid-cli
+StateDirectory=keyhybrid
+StateDirectoryMode=0700
+# Some quando o serviço para: ninguém fica com um socket no lugar do serviço
+RuntimeDirectory=keyhybrid
+RuntimeDirectoryMode=0750
+Environment=KEYHYBRID_HOME=/var/lib/keyhybrid
+Environment=KEYHYBRID_REQUIRE_KEK=1
+Environment=KEYHYBRID_CLI_TOKEN_FILE=/run/keyhybrid/cli.token
+# Canal do app desktop; o TCP continua para os agentes
+Environment=KEYHYBRID_UNIX_SOCKET=/run/keyhybrid/gateway.sock
+LoadCredentialEncrypted=master.key:/etc/credstore.encrypted/keyhybrid-master.key
+ExecStart=/usr/local/lib/keyhybrid/keyhybrid-server serve --http=127.0.0.1:8090
+Restart=on-failure
+RestartSec=2
+# sem core dump: o core levaria as chaves da memória e do ambiente
+LimitCORE=0
+# Endurecimento da unit de usuário
+NoNewPrivileges=yes
+UMask=0077
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+MemoryDenyWriteExecute=yes
+# Só a unit de sistema pode
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

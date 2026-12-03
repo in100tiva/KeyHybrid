@@ -158,6 +158,33 @@ Com token escopado, dá `400`: um `kh_st_` na query (cru ou codificado uma vez) 
 
 **Limite honesto:** a resposta do provedor chega inteira a quem chamou. Um endpoint do provedor que ecoe o cabeçalho de autenticação (mensagem de erro, rota de depuração) entrega a chave. Enquanto vale, o token escopado tem o poder da chave em qualquer caminho da `base_url` do alias; ele é limitado pelo `expires_at`, revogável e auditado. O caminho da URL e o corpo não são conferidos, nem um `kh_st_` codificado num cabeçalho ou codificado mais de uma vez na query: um token posto assim segue ao provedor. O caminho e a query, mesmo de uma chamada recusada, ficam no log de requisições do gateway em `pb_data`.
 
+## Serviço de sistema (Linux)
+
+No modo de usuário, um processo com o seu usuário consegue ler o cofre. O serviço de sistema ([#84](https://github.com/in100tiva/KeyHybrid/issues/84)) roda o gateway com um usuário próprio. A release publica os arquivos desse modo; o instalador ainda não existe, e nada é ativado sozinho.
+
+**Pré-requisitos** (sem eles, o modo não protege nada)
+
+- O seu usuário fora dos grupos `docker`, `lxd`, `libvirt` e `disk`, que equivalem a root, e do `input`, que lê o teclado.
+- `sudo` sempre com senha, sem `NOPASSWD`.
+- Sessão Wayland, não X11 (Xorg): no X11, qualquer programa com o seu usuário lê o que você digita, inclusive a senha de administrador.
+- Servidor, `kh-vault`, unit e action do polkit vindos da release e conferidos pelo `SHA256SUMS.txt`, nunca de uma pasta que um agente edita.
+
+**O que fecha**
+
+- O cofre, a chave mestra selada e o token de revelação ficam em `/var/lib/keyhybrid` (`0700`, usuário `keyhybrid`).
+- A chave mestra é selada por uma KEK cifrada pelo `systemd-creds` com `--with-key=auto`. Numa máquina com TPM2, uma cópia do disco não abre o cofre em outro lugar.
+- Exportar ou restaurar o cofre exige root. Pelo `pkexec`, o polkit pede a senha de administrador a cada vez.
+
+**O que não fecha**
+
+- Quem está no grupo `keyhybrid-cli` (você e os agentes com o seu usuário) lê o token de uso e fala com o gateway pela porta 8090 e pelo socket `/run/keyhybrid/gateway.sock`: usa as chaves e pode cadastrar, trocar e apagar chaves.
+- Com o serviço parado, outro programa local pode ocupar a porta 8090 e receber o que for enviado a ela.
+- Um agente pode abrir o mesmo pedido de senha do backup. Só aprove um pedido que você mesmo acabou de iniciar.
+- Um programa com o seu usuário pode trocar o app, o atalho dele ou o `sudo` que você digita, e capturar o próximo backup ou a sua senha de administrador, que abre tudo.
+- Depois de um `sudo` com senha, outro processo no mesmo terminal pode virar root por alguns minutos sem novo pedido, e exportar o cofre sem passar pelo polkit. `Defaults timestamp_timeout=0` no sudoers desliga esse prazo.
+- O que foi lido antes da migração continua exposto: troque essas chaves no provedor.
+- TPM resetado, Secure Boot alterado ou sistema reinstalado podem perder a KEK, e o cofre não abre mais. Mantenha o `.khvault` em dia.
+
 ## Nosso compromisso
 
 | Etapa | Prazo alvo |
