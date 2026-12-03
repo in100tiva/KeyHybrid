@@ -2,9 +2,15 @@ package main
 
 import (
 	"bytes"
+	"encoding/pem"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -66,6 +72,160 @@ func TestRevealSecretsMensagens(t *testing.T) {
 		}
 		conferirMensagem(t, buf.String(), []string{"não está respondendo em " + gw, "systemctl --user start keyhybrid.service", "abra o app KeyHybrid"}, token, segredo)
 	})
+}
+
+func TestAvisoProxy(t *testing.T) {
+	itens := []khListItem{
+		{Alias: "anth", Kind: "service", Provider: "outro"},
+		{Alias: "gh", Kind: "service", Provider: "github"},
+		{Alias: "vc", Kind: "service", Provider: "vercel"},
+		{Alias: "ia", Kind: "ai", Provider: "openrouter"},
+		{Alias: "pub", Kind: "service"}, // listagem sem o token local: sem provedor
+		{Alias: "oa", Kind: "service", Provider: "openai", Namespace: "proj"},
+	}
+	var buf bytes.Buffer
+	avisarProxy(&buf, itens, "", []string{"ANTH", "gh", "vc", "ia", "pub", "oa"})
+	if linhas := strings.Split(strings.TrimSpace(buf.String()), "\n"); len(linhas) != 1 || !strings.Contains(linhas[0], "--proxy NOME_URL=ANTH") {
+		t.Fatalf("aviso inesperado:\n%s", buf.String())
+	}
+	buf.Reset()
+	avisarProxy(&buf, itens, "PROJ", []string{"oa"})
+	if !strings.Contains(buf.String(), "--proxy NOME_URL=oa") {
+		t.Fatalf("namespace sem aviso:\n%s", buf.String())
+	}
+	buf.Reset()
+	avisarProxy(&buf, nil, "", []string{"anth"})
+	if buf.Len() != 0 {
+		t.Fatalf("listagem falha não pode avisar:\n%s", buf.String())
+	}
+}
+
+// Roda f com o os.Stderr trocado por um pipe e devolve o que foi escrito nele
+func capturarStderr(t *testing.T, f func() int) (int, string) {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	antigo := os.Stderr
+	os.Stderr = w
+	defer func() { os.Stderr = antigo }()
+	var buf bytes.Buffer
+	pronto := make(chan struct{})
+	go func() { _, _ = io.Copy(&buf, r); close(pronto) }()
+	code := f()
+	os.Stderr = antigo
+	_ = w.Close()
+	<-pronto
+	_ = r.Close()
+	return code, buf.String()
+}
+
+// Sem --proxy, o kh run avisa no stderr ao revelar chave de serviço, sem mudar o código de saída
+func TestKhRunAvisoProxy(t *testing.T) {
+	const segredo = "segredo-svc-123456"
+	var listagens atomic.Int32
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/keyhybrid/reveal":
+			if r.Header.Get("X-KeyHybrid-Reveal-Token") != "tok-rev" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_, _ = io.WriteString(w, `{"secrets":{"svc":"`+segredo+`"}}`)
+		case "/api/keyhybrid/keys":
+			listagens.Add(1)
+			if r.Header.Get("X-KeyHybrid-Reveal-Token") != "" || r.Header.Get("X-KeyHybrid-Token") == "tok-rev" {
+				t.Error("o token de revelação foi para a listagem")
+			}
+			if r.Header.Get("X-KeyHybrid-Token") != "tok-cli" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_, _ = io.WriteString(w, `[{"alias":"svc","kind":"service","provider":"outro"}]`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	gw := httptest.NewServer(h)
+	defer gw.Close()
+	home := t.TempDir()
+	sock := filepath.Join(home, "gw.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gwUnix := &http.Server{Handler: h}
+	go func() { _ = gwUnix.Serve(ln) }()
+	defer gwUnix.Close()
+	gwTLS := httptest.NewTLSServer(h)
+	defer gwTLS.Close()
+	ca := filepath.Join(home, "ca.pem")
+	if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: gwTLS.Certificate().Raw}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("KEYHYBRID_TLS_CA", ca)
+	t.Setenv("HOME", home)
+	t.Setenv("KEYHYBRID_HOME", home)
+	t.Setenv("KH_GATEWAY", gw.URL)
+	for _, v := range []string{"KH_TOKEN", "KEYHYBRID_TOKEN", "KEYHYBRID_CLI_TOKEN_FILE"} {
+		t.Setenv(v, "")
+	}
+	if err := os.MkdirAll(filepath.Dir(revealTokenPath()), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(revealTokenPath(), []byte("tok-rev\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// o filho confere que recebeu o segredo e sai com 3: o código do filho tem de chegar intacto
+	args := []string{"-e", "X=svc", "--", "sh", "-c", `test "$X" = ` + segredo + ` || exit 9; exit 3`}
+	casos := []struct {
+		nome, tokenLocal, envNome, envValor, gateway string
+		avisa                                        bool
+		listagens                                    int32
+	}{
+		{"token local aceito", "tok-cli", "", "", gw.URL, true, 1},
+		{"token local recusado", "outro", "", "", gw.URL, false, 1},
+		{"KH_TOKEN definido", "tok-cli", "KH_TOKEN", "tok-rev", gw.URL, false, 0},
+		{"KEYHYBRID_TOKEN definido", "tok-cli", "KEYHYBRID_TOKEN", "tok-rev", gw.URL, false, 0},
+		{"gateway unix", "tok-cli", "", "", "unix://" + sock, false, 0},
+		{"gateway https", "tok-cli", "", "", gwTLS.URL, false, 0},
+	}
+	for _, c := range casos {
+		t.Run(c.nome, func(t *testing.T) {
+			listagens.Store(0)
+			t.Setenv("KH_GATEWAY", c.gateway)
+			if c.envNome != "" {
+				t.Setenv(c.envNome, c.envValor)
+			}
+			if err := os.WriteFile(cliTokenPath(), []byte(c.tokenLocal), 0600); err != nil {
+				t.Fatal(err)
+			}
+			code, saida := capturarStderr(t, func() int { return runCmd(args) })
+			if code != 3 {
+				t.Fatalf("código = %d, esperado 3; stderr:\n%s", code, saida)
+			}
+			if got := strings.Contains(saida, "--proxy NOME_URL=svc"); got != c.avisa {
+				t.Errorf("aviso = %v, esperado %v; stderr:\n%s", got, c.avisa, saida)
+			}
+			if n := listagens.Load(); n != c.listagens {
+				t.Errorf("listagens = %d, esperado %d", n, c.listagens)
+			}
+			conferirMensagem(t, saida, nil, segredo, "tok-cli", "tok-rev")
+		})
+	}
+}
+
+// http://LOCALHOST passa no hostAllowed, mas o Go só pula o proxy para "localhost" em minúsculas
+func TestKhClientSemProxyLocal(t *testing.T) {
+	for _, gw := range []string{"http://LOCALHOST:8090", "http://127.0.0.1:8090", "unix:///tmp/kh.sock"} {
+		if khClientForGateway(gw).Transport.(*http.Transport).Proxy != nil {
+			t.Errorf("%s: o cliente do kh usa o proxy do ambiente", gw)
+		}
+	}
+	if khClientForGateway("https://kh.exemplo.com").Transport.(*http.Transport).Proxy == nil {
+		t.Error("https:// perdeu o proxy do ambiente")
+	}
 }
 
 func conferirMensagem(t *testing.T, msg string, espera []string, proibidos ...string) {

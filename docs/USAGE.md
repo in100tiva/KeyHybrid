@@ -157,6 +157,52 @@ Usa o token local (`~/.keyhybrid/.cli.token`) e o mesmo `KH_GATEWAY` do `kh run`
 
 No app desktop, o botão **validade** na linha da chave abre a edição dos dois campos sem ativar a chave e mostra onde ver a validade e o escopo no painel de cada provedor conhecido (OpenRouter, Anthropic, OpenAI, Gemini, Groq, Vercel, Supabase e GitHub), com o link da doc oficial. O `aviso` aparece como ⚠ na linha da chave e no rodapé. Gateway anterior a esta rota responde 404, e o app mostra o erro.
 
+### `kh run --proxy`
+
+Com `--proxy NOME_URL=<alias>[/caminho]`, o comando filho usa a chave de serviço sem receber o segredo. `NOME_URL` recebe `http://127.0.0.1:8090/proxy/<alias>[/caminho]`. A variável da chave (o `-e` ou `--fd` do mesmo alias, obrigatório) recebe um token escopado (`kh_st_…`) só com `proxy`, restrito a esses aliases e ao namespace do `-n`. O token vale 24 h e é revogado quando o comando termina. Exige `KH_GATEWAY` `http://` em loopback (o padrão) e o token local, e só atende chave `kind: "service"`. A chave de IA cadastrada para o `/v1` não serve no `/proxy`: cadastre a mesma chave de novo como serviço, com outro alias.
+
+```bash
+kh run --proxy OPENAI_BASE_URL=openai/v1 -e OPENAI_API_KEY=openai -- python app.py
+```
+
+**Ordem de preferência para agentes:**
+
+1. `/proxy/<alias>` chamado direto, com o token local: o segredo não entra em processo nenhum.
+2. `/v1` com `kh-<alias>`, para chave de IA no dialeto da OpenAI.
+3. `kh run --proxy`, para CLI que aceita trocar a URL base (tabela abaixo).
+4. `kh run` sem `--proxy`, só para CLI que não aceita: o segredo entra no ambiente do filho.
+
+Sem `--proxy`, o `kh run` avisa no stderr quando entrega ao comando o segredo de uma chave de serviço, com o `--proxy NOME_URL=<alias>` a acrescentar. O aviso não muda o comando nem o código de saída. Ele não aparece para chave de IA ou de segredo, para os provedores `github` e `vercel` (sem URL base, na tabela), nem quando a listagem não aceita o token local (por exemplo, com `KH_TOKEN` ou `KEYHYBRID_TOKEN` definidos), nem com `KH_GATEWAY` `unix://` ou `https://`, que o `--proxy` não aceita.
+
+**Por provedor** (conferido na documentação oficial em 03/12/2026; o que não está aqui não foi conferido):
+
+| CLI ou SDK | Alias de serviço | `--proxy` | Variável da chave → cabeçalho | Fonte |
+| --- | --- | --- | --- | --- |
+| OpenAI, SDK Python `openai` | `https://api.openai.com`, cabeçalho padrão (`Authorization: Bearer`): o item `openai` do app | `OPENAI_BASE_URL=<alias>/v1` | `OPENAI_API_KEY` → `Authorization: Bearer` | [openai-python](https://github.com/openai/openai-python), [API](https://developers.openai.com/api/reference/overview) |
+| Anthropic, CLI `claude` | `https://api.anthropic.com`, `auth_header` `x-api-key` (cadastro abaixo) | `ANTHROPIC_BASE_URL=<alias>` (sem `/v1`) | `ANTHROPIC_AUTH_TOKEN` → `Authorization: Bearer`, ou `ANTHROPIC_API_KEY` → `x-api-key` (no modo interativo a CLI pede aprovação uma vez) | [gateway](https://code.claude.com/docs/en/llm-gateway-connect), [API](https://platform.claude.com/docs/en/api/overview) |
+| Anthropic, SDK Python `anthropic` | o mesmo alias | `ANTHROPIC_BASE_URL=<alias>` | `ANTHROPIC_API_KEY` | [SDK Python](https://platform.claude.com/docs/en/cli-sdks-libraries/sdks/python) |
+| Gemini CLI `gemini` (chave da API) | `https://generativelanguage.googleapis.com`, `auth_header` `x-goog-api-key` | `GOOGLE_GEMINI_BASE_URL=<alias>` (sem versão: o SDK `@google/genai` acrescenta) | `GEMINI_API_KEY` → `x-goog-api-key` | [configuração](https://geminicli.com/docs/reference/configuration/), [API](https://aistudio.google.com/api-reference), [cabeçalho no SDK](https://github.com/googleapis/js-genai/blob/main/src/node/_node_auth.ts), [versão na URL](https://github.com/googleapis/js-genai/blob/main/src/_api_client.ts) |
+| GitHub CLI `gh` | só `kh run`: `GH_HOST` recebe só o nome do host | — | `GH_TOKEN` | [variáveis do gh](https://cli.github.com/manual/gh_help_environment) |
+| Vercel CLI `vercel` | só `kh run`: nenhuma opção global troca a URL da API | — | `VERCEL_TOKEN` | [opções globais](https://vercel.com/docs/cli/global-options) |
+
+Com o alias em `x-api-key` ou `x-goog-api-key`, o gateway aceita o `kh_st_` tanto em `Authorization: Bearer` quanto nesse cabeçalho, apaga o `kh_st_` e manda a chave real no cabeçalho do alias. A Gemini CLI só aceita `http://` em `localhost`, `127.0.0.1` ou `[::1]`, e o gateway padrão atende.
+
+**Cadastro de alias com `x-api-key` ou `x-goog-api-key`.** O app ainda não mostra o campo de cabeçalho, então o cadastro é pela API. O segredo é lido sem eco e segue pelo stdin do `curl`, fora da linha de comando e do histórico (bash):
+
+```bash
+read -rs -p 'Chave: ' K; echo
+printf '{"alias":"anthropic-svc","kind":"service","base_url":"https://api.anthropic.com","auth_header":"x-api-key","auth_prefix":"","secret_key":"%s"}' "$K" |
+  curl -sS --noproxy '*' -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:8090/api/keyhybrid/keys \
+    -H @<(printf 'X-KeyHybrid-Token: %s\n' "$(cat ~/.keyhybrid/.cli.token)") -H 'Content-Type: application/json' --data-binary @-
+unset K
+```
+
+O `printf` é builtin do bash, então nem o segredo nem o token local aparecem na lista de processos. Para o Gemini, troque `base_url` por `https://generativelanguage.googleapis.com` e `auth_header` por `x-goog-api-key`. A resposta `200` indica que a chave foi gravada. Se o alias já existe no namespace, a chave dele é substituída sem confirmação: confira antes com `kh list`. Não use esta receita para chave com `"` ou `\`: o JSON pode sair inválido (`400`) ou ser gravado com outro valor.
+
+**Já tem um `kh_st_`?** Se o agente recebeu um `kh_st_` com escopo `proxy` em `KH_TOKEN`, o `kh run --proxy` recusa com saída 2, porque ele emite o token do filho com o token local. Nesse caso, defina você mesmo a URL e a chave: `p="${NO_PROXY:-$no_proxy}" q="${no_proxy:-$NO_PROXY}"; NO_PROXY="${p:+$p,}127.0.0.1,localhost,::1" no_proxy="${q:+$q,}127.0.0.1,localhost,::1" OPENAI_BASE_URL=http://127.0.0.1:8090/proxy/openai/v1 OPENAI_API_KEY="$KH_TOKEN" python app.py`. O `NO_PROXY` (e o `--noproxy '*'` do cadastro) impede que um `http_proxy` da shell receba em claro o token e o corpo da chamada. O comando acrescenta o loopback ao valor que a shell já tinha e, se só uma das duas variáveis existe, copia o valor dela para a outra, como o `kh run --proxy` faz no filho. Se o valor já é `*`, não mexa: o `*` só vale sozinho. O gateway aceita o `kh_st_` em `Authorization: Bearer`, em `X-KeyHybrid-Token` e no cabeçalho de autenticação do alias ([SECURITY.md](../SECURITY.md#token-escopado-no-proxy)).
+
+**Teto:** cada chamada ao `/proxy` dura no máximo 5 minutos, igual ao `/v1`, e uma resposta em streaming mais longa é cortada. Um comando filho que passe de 24 h recebe `401` (token expirado).
+
 ## Importar um `.env`
 
 Quem já tem as chaves num `.env` não precisa redigitar: **Importar .env**, no dock da interface, abre uma área onde você cola o conteúdo ou solta o arquivo. O texto fica mascarado na tela e só na memória do app.
