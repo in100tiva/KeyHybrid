@@ -321,3 +321,67 @@ func TestVaultSemCofreNaoCria(t *testing.T) {
 		t.Fatalf("prévia sem cofre = %+v, %v", rep, err)
 	}
 }
+
+// Cadastro antigo como ficou no disco: kind vazio, provider em maiúsculas e sem modelo padrão
+func salvarRegistroLegado(t *testing.T, app core.App) {
+	t.Helper()
+	col, err := app.FindCollectionByNameOrId("vault_keys")
+	if err != nil {
+		t.Fatalf("FindCollectionByNameOrId: %v", err)
+	}
+	enc, err := encryptSecretAtRest("segredo-legado-123456")
+	if err != nil {
+		t.Fatalf("encryptSecretAtRest: %v", err)
+	}
+	rec := core.NewRecord(col)
+	rec.Set("alias", "Legada")
+	rec.Set("provider", "OpenRouter")
+	rec.Set("secret_key", enc)
+	if err := app.Save(rec); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+}
+
+// Valores fixos do teste, não do dump: dois cofres feitos do mesmo dump saem iguais mesmo com segredo trocado
+func conferirSegredosMigrados(t *testing.T, dump string) {
+	t.Helper()
+	var doc vaultDoc
+	if err := json.Unmarshal([]byte(dump), &doc); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, e := range doc.Entries {
+		got[e.Alias] = e.Secret
+	}
+	want := map[string]string{"Minha-IA": segredoIA, "API-Clientes": "segredo-svc-123456", "Legada": "segredo-legado-123456"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("segredos no destino = %v; esperava %v", got, want)
+	}
+}
+
+// A migração confere o cofre novo contra a ida e volta do dump antigo, nunca contra o dump cru:
+// o apply normaliza o registro legado e o cru difere mesmo com tudo certo
+func TestMigracaoComparaIdaEVolta(t *testing.T) {
+	antigo := abrirVaultEm(t, t.TempDir())
+	aplicar(t, antigo, "replace", entradaIA("Minha-IA", segredoIA, true), entradaServico("API-Clientes", "segredo-svc-123456"))
+	salvarRegistroLegado(t, antigo)
+	doc, err := dumpVault(antigo)
+	if err != nil {
+		t.Fatalf("dumpVault: %v", err)
+	}
+	cru := dumpJSON(t, antigo) // antes de abrir outro cofre: a chave mestra em memória é uma só
+
+	idaEVolta := func() string {
+		app := abrirVaultEm(t, t.TempDir())
+		aplicar(t, app, "merge", doc.Entries...)
+		return dumpJSON(t, app)
+	}
+	destino, referencia := idaEVolta(), idaEVolta()
+	if destino != referencia {
+		t.Fatalf("destino difere da referência:\n%s\n%s", destino, referencia)
+	}
+	conferirSegredosMigrados(t, destino)
+	if destino == cru {
+		t.Fatal("dump cru igual ao do destino: o registro legado não exercitou a normalização")
+	}
+}
