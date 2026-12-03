@@ -915,20 +915,22 @@ func etagMatches(ifNoneMatch, etag string) bool {
 	return false
 }
 
-// Segredos em claro só para o kh run / Cais (#44): exige o .reveal.token ou kh_st_* com escopo reveal.
-// Nunca aceita o .cli.token local do proxy.
+// revealHandler: o /reveal sem .cli.token e no modo direto, como antes do #86.
 func revealHandler(app core.App, revealToken string) func(*core.RequestEvent) error {
-	return revealHandlerWithConfig(app, revealToken, ServerConfig{})
+	return revealHandlerWithConfig(app, "", revealToken, ServerConfig{}, novasAprovacoes())
 }
 
-func revealHandlerWithConfig(app core.App, revealToken string, cfg ServerConfig) func(*core.RequestEvent) error {
+// Segredos em claro só para o kh run / Cais (#44): exige o .reveal.token ou kh_st_* com escopo reveal.
+// No modo direto nunca aceita o .cli.token local do proxy; no modo aprovação (#86) ele só abre pedido pendente.
+// Modo aprovação: pedido local (.cli.token ou .reveal.token) espera o app decidir; kh_st_ com escopo reveal segue direto.
+func revealHandlerWithConfig(app core.App, cliToken, revealToken string, cfg ServerConfig, a *aprovacoes) func(*core.RequestEvent) error {
 	return func(evt *core.RequestEvent) error {
-		_ = cfg
+		emAprovacao := a.modoAprovacao // uma leitura por pedido: autorizar o .cli.token e abrir o pedido decidem pelo mesmo modo
 		if evt.Request.Header.Get("Origin") != "" {
 			recordAudit(app, evt, "browser", "", "reveal", "", "", http.StatusForbidden)
 			return evt.ForbiddenError("Reveal não aceita requisição de navegador", nil)
 		}
-		actor, scopedTok, st, errMsg := authorizeRequest(app, evt.Request, "", revealToken, false, "reveal")
+		actor, scopedTok, st, errMsg := authorizeRequest(app, evt.Request, cliToken, revealToken, emAprovacao && !cfg.RequireScopedTokens, "reveal")
 		if st != 0 {
 			recordAudit(app, evt, actor, tokenIDOf(scopedTok), "reveal", "", "", st)
 			if st == http.StatusTooManyRequests {
@@ -941,9 +943,10 @@ func revealHandlerWithConfig(app core.App, revealToken string, cfg ServerConfig)
 		}
 
 		var req struct {
-			Aliases   []string `json:"aliases"`
-			Namespace string   `json:"namespace"`
-			All       bool     `json:"all"`
+			Aliases   []string          `json:"aliases"`
+			Namespace string            `json:"namespace"`
+			All       bool              `json:"all"`
+			Comando   *comandoDeclarado `json:"comando"`
 		}
 		if err := json.NewDecoder(io.LimitReader(evt.Request.Body, 64<<10)).Decode(&req); err != nil {
 			return evt.BadRequestError("JSON inválido", err)
@@ -955,6 +958,18 @@ func revealHandlerWithConfig(app core.App, revealToken string, cfg ServerConfig)
 		if scopedTok != nil && !scopedTok.AllowsNamespace(ns) {
 			recordAudit(app, evt, actor, scopedTok.ID, "reveal", ns, "", http.StatusForbidden)
 			return evt.ForbiddenError("Token sem permissão para o namespace solicitado", nil)
+		}
+		var pedido *pedidoRevelacao
+		if emAprovacao && scopedTok == nil { // kh_st_ com reveal NÃO passa pela aprovação (decisão 21)
+			if req.All || req.Comando == nil {
+				return evt.BadRequestError("No modo aprovação o pedido local leva os aliases um a um e o comando (atualize o kh)", nil)
+			}
+			if pedido, err = novoPedido(actor, ns, req.Aliases, *req.Comando); err != nil {
+				if errors.Is(err, errPedidoInvalido) {
+					return evt.BadRequestError(err.Error(), nil)
+				}
+				return evt.InternalServerError("Falha ao abrir o pedido", err)
+			}
 		}
 
 		allRecords, _ := app.FindAllRecords("vault_keys")
@@ -1004,6 +1019,20 @@ func revealHandlerWithConfig(app core.App, revealToken string, cfg ServerConfig)
 			log.Printf("[KeyHybrid] reveal: alias não cadastrado: %s\n", strings.Join(missing, ", "))
 			recordAudit(app, evt, actor, tokenIDOf(scopedTok), "reveal", ns, strings.Join(missing, ","), http.StatusNotFound)
 			return evt.JSON(http.StatusNotFound, map[string]any{"message": "Alias não cadastrado", "missing": missing})
+		}
+		if pedido != nil {
+			if seguir, err := a.esperarDecisao(evt, pedido); !seguir {
+				return err
+			}
+			// relê depois da espera: a chave pode ter sido apagada ou rotacionada enquanto o dono decidia
+			for i, item := range resolved {
+				rec, err := app.FindRecordById("vault_keys", item.rec.Id)
+				if err != nil {
+					recordAudit(app, evt, actor, "", "reveal", ns, item.keyName, http.StatusNotFound)
+					return evt.JSON(http.StatusNotFound, map[string]any{"message": "Alias apagado durante a espera", "missing": []string{item.keyName}})
+				}
+				resolved[i].rec = rec
+			}
 		}
 
 		recs := make([]*core.Record, 0, len(resolved))
@@ -1355,8 +1384,13 @@ func main() {
 		// Proxy de chave de serviço: o cliente chama /proxy/<alias>/... e a chave entra só no cabeçalho
 		e.Router.Any("/proxy/{alias}/{path...}", proxyServiceHandler(app, cliToken))
 
-		// Segredos em claro só para o kh run / scoped tokens com escopo reveal
-		e.Router.POST("/api/keyhybrid/reveal", revealHandlerWithConfig(app, revealToken, cfg))
+		// Segredos em claro só para o kh run / scoped tokens com escopo reveal; o modo aprovação ainda não liga fora dos testes
+		aprov := novasAprovacoes()
+		bindAprovacaoRoutes(app, revealToken, aprov,
+			func(p string, h func(*core.RequestEvent) error) { e.Router.GET(p, h) },
+			func(p string, h func(*core.RequestEvent) error) { e.Router.POST(p, h) },
+		)
+		e.Router.POST("/api/keyhybrid/reveal", revealHandlerWithConfig(app, cliToken, revealToken, cfg, aprov))
 
 		proxyChatHandler := proxyChatWithConfig(app, cliToken, cfg)
 
