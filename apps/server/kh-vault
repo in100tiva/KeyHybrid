@@ -1,0 +1,52 @@
+#!/bin/bash
+# Backup e restauração do cofre do serviço de sistema (#84). Roda pelo pkexec, que pede a senha de
+# administrador (action io.github.in100tiva.keyhybrid.kh-vault).
+# Segredo só passa por pipe e variável do shell, nunca por argumento nem por ambiente de processo.
+set -u
+umask 077
+ulimit -c 0
+
+servidor=/usr/local/lib/keyhybrid/keyhybrid-server
+casa=/var/lib/keyhybrid
+credencial=/etc/credstore.encrypted/keyhybrid-master.key
+
+falha() {
+  printf 'kh-vault: %s\n' "$1" >&2
+  exit 1
+}
+
+case "$#:$*" in
+  '1:dump') comando=(vault-dump) ;;
+  '3:apply --mode merge' | '3:apply --mode replace') comando=(vault-apply --mode "$3") ;;
+  '4:apply --mode merge --dry-run' | '4:apply --mode replace --dry-run') comando=(vault-apply --mode "$3" --dry-run) ;;
+  *)
+    printf 'uso: kh-vault dump | kh-vault apply --mode merge|replace [--dry-run]\n' >&2
+    exit 2
+    ;;
+esac
+
+[ "$EUID" -eq 0 ] || falha 'só roda como root; use o pkexec'
+for programa in /usr/bin/setpriv /usr/bin/systemd-creds "$servidor"; do
+  [ -x "$programa" ] || falha "$programa não existe ou não é executável"
+done
+
+# Como root, o SQLite criaria arquivos de root no cofre; e um link plantado na pasta do serviço faria o root ler outro arquivo
+como_servico() {
+  /usr/bin/env -i PATH=/usr/bin:/bin KEYHYBRID_HOME="$casa" KEYHYBRID_REQUIRE_KEK=1 KEYHYBRID_KEK_FD=3 \
+    /usr/bin/setpriv --reuid=keyhybrid --regid=keyhybrid-cli --clear-groups --no-new-privs -- "$@"
+}
+
+token=$(como_servico /usr/bin/cat -- "$casa/.keyhybrid/.reveal.token") && [ -n "$token" ] ||
+  falha 'token de revelação do serviço ausente; suba o serviço: systemctl start keyhybrid.service'
+kek=$(/usr/bin/systemd-creds decrypt --name=master.key "$credencial" -) && [ -n "$kek" ] ||
+  falha "a KEK de $credencial não abriu"
+
+exec 3< <(printf %s "$kek")
+{
+  printf '%s\n' "$token"
+  [ "$1" = dump ] || /usr/bin/cat
+} | como_servico "$servidor" "${comando[@]}"
+rc=${PIPESTATUS[1]}
+# 126 e 127 são do pkexec (senha cancelada e sem autorização)
+[ "$rc" -lt 126 ] || rc=1
+exit "$rc"

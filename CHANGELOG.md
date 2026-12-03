@@ -6,6 +6,10 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o 
 
 ## [Não publicado]
 
+### Adicionado
+
+- **Arquivos do serviço de sistema na release** ([#84](https://github.com/in100tiva/KeyHybrid/issues/84)): a unit `keyhybrid-sistema.service` (usuário próprio, KEK obrigatória e socket do app em `/run/keyhybrid/gateway.sock`), o `kh-vault` (backup e restauração do cofre do serviço, pelo `pkexec`) e a action do polkit saem em cada release, cobertos pelo `SHA256SUMS.txt`. Esta versão não instala nem ativa nada disso.
+
 ## [0.3.0] - 2026-12-02
 
 ### Adicionado
