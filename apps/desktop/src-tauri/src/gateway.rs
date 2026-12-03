@@ -31,6 +31,13 @@ pub struct KeySafeView {
     pub last_used_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_status: Option<u16>,
+    // Validade e escopo DA CHAVE NO PROVEDOR e o aviso pronto do gateway (#87): só vêm com o token local
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expira_em: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escopo_provedor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aviso: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -298,9 +305,94 @@ pub async fn delete_vault_key(
     Ok(())
 }
 
+/// Id de registro vindo da webview: só letras e dígitos ASCII, para não virar caminho na URL.
+fn id_de_chave_valido(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// Erro da rota de validade para a tela: a mensagem do gateway e, no 404, o motivo provável.
+fn erro_da_meta(status: reqwest::StatusCode, corpo: &str) -> String {
+    let msg = serde_json::from_str::<serde_json::Value>(corpo)
+        .ok()
+        .and_then(|v| v.get("message")?.as_str().map(str::to_string))
+        .unwrap_or_else(|| corpo.trim().to_string());
+    if status == reqwest::StatusCode::NOT_FOUND {
+        // Gateway anterior à #87 não tem a rota: o erro aparece, nada de seguir calado
+        return format!(
+            "HTTP 404: {msg} (gateway sem a edição de validade: atualize o KeyHybrid; ou a chave foi removida)"
+        );
+    }
+    format!("HTTP {}: {msg}", status.as_u16())
+}
+
+async fn enviar_meta(
+    client: &Client,
+    gateway_url: &str,
+    token: &str,
+    id: &str,
+    expira_em: &str,
+    escopo_provedor: &str,
+) -> Result<(), String> {
+    if !id_de_chave_valido(id) {
+        return Err("Id de chave inválido".to_string());
+    }
+    let url = format!(
+        "{}/api/keyhybrid/keys/{}/meta",
+        gateway_url.trim_end_matches('/'),
+        id
+    );
+    // O gateway troca os dois campos juntos: campo ausente ou vazio limpa
+    let resp = client
+        .post(&url)
+        .header("X-KeyHybrid-Token", token)
+        .json(&serde_json::json!({ "expira_em": expira_em, "escopo_provedor": escopo_provedor }))
+        .send()
+        .await
+        .map_err(|e| format!("Falha ao falar com o Gateway: {e}"))?;
+    let status = resp.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Err("Token local recusado: reinicie o gateway do KeyHybrid".to_string());
+    }
+    if !status.is_success() {
+        let corpo = resp.text().await.unwrap_or_default();
+        return Err(erro_da_meta(status, &corpo));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn update_vault_key_meta(
+    window: tauri::WebviewWindow,
+    gateway_url: String,
+    id: String,
+    expira_em: String,
+    escopo_provedor: String,
+) -> Result<(), String> {
+    assert_local_origin(&window)?;
+    if has_vault_pin().unwrap_or(false) && !is_unlocked() {
+        return Err(
+            "Cofre bloqueado. Digite seu PIN de 6 dígitos para autorizar editar a validade."
+                .to_string(),
+        );
+    }
+    let token = cli_token()?;
+    let client = cliente(5)?;
+    enviar_meta(
+        &client,
+        &gateway_url,
+        &token,
+        &id,
+        &expira_em,
+        &escopo_provedor,
+    )
+    .await
+}
+
 #[cfg(all(test, unix))]
 mod tests {
-    use super::{HealthStatus, cliente_em};
+    use super::{
+        HealthStatus, KeySafeView, cliente_em, enviar_meta, erro_da_meta, id_de_chave_valido,
+    };
     use std::io::{Read, Write};
     use std::os::unix::net::UnixListener;
 
@@ -351,6 +443,110 @@ mod tests {
         assert_eq!(health.status, "ok");
         let pedido = servidor.join().unwrap();
         assert!(pedido.starts_with("GET /api/keyhybrid/health "));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn key_safe_view_leva_validade_escopo_e_aviso() {
+        let novo = r#"{"id":"abc123","alias":"ia","provider":"openrouter","masked_key":"sk-or-…1234","virtual_token":"kh-ia","default_model":"openrouter/auto","active":true,"expira_em":"2027-01-31","escopo_provedor":"só leitura","aviso":"vence em 7 dias"}"#;
+        let v: KeySafeView = serde_json::from_str(novo).unwrap();
+        let ida = serde_json::to_value(&v).unwrap();
+        assert_eq!(ida["expira_em"], "2027-01-31");
+        assert_eq!(ida["escopo_provedor"], "só leitura");
+        assert_eq!(ida["aviso"], "vence em 7 dias");
+        // gateway anterior à #87: sem os campos, a listagem continua lendo
+        let antigo = r#"{"id":"abc123","alias":"ia","provider":"openrouter","masked_key":"m","virtual_token":"kh-ia","default_model":"m","active":false}"#;
+        let v: KeySafeView = serde_json::from_str(antigo).unwrap();
+        assert!(v.expira_em.is_none() && v.escopo_provedor.is_none() && v.aviso.is_none());
+    }
+
+    #[test]
+    fn id_de_chave_valido_recusa_caminho() {
+        assert!(id_de_chave_valido("abc123"));
+        for ruim in ["", "../x", "a/b", "a?b", "a%2fb", "abc 123", "a#b"] {
+            assert!(!id_de_chave_valido(ruim), "{ruim}");
+        }
+    }
+
+    #[test]
+    fn erro_da_meta_mostra_a_mensagem_do_gateway() {
+        let e = erro_da_meta(
+            reqwest::StatusCode::BAD_REQUEST,
+            r#"{"data":{},"message":"Validade inválida: use a data no formato AAAA-MM-DD.","status":400}"#,
+        );
+        assert!(
+            e.starts_with("HTTP 400:") && e.contains("AAAA-MM-DD"),
+            "{e}"
+        );
+        assert!(
+            erro_da_meta(reqwest::StatusCode::BAD_GATEWAY, "texto puro").contains("texto puro")
+        );
+    }
+
+    #[tokio::test]
+    async fn meta_manda_os_dois_campos_e_mostra_o_404() {
+        let mut r = [0u8; 8];
+        getrandom::fill(&mut r).unwrap();
+        // pasta curta: caminho de socket Unix tem limite de 108 bytes
+        let dir = std::env::temp_dir().join(format!("kh-meta-{:x}", u64::from_le_bytes(r)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("g.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let servidor = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut pedido = Vec::new();
+            let mut byte = [0u8; 1];
+            while !pedido.ends_with(b"\r\n\r\n") {
+                if conn.read(&mut byte).unwrap() == 0 {
+                    break;
+                }
+                pedido.push(byte[0]);
+            }
+            let cabecalhos = String::from_utf8_lossy(&pedido).to_ascii_lowercase();
+            let tamanho: usize = cabecalhos
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .expect("pedido sem content-length")
+                .trim()
+                .parse()
+                .unwrap();
+            let mut corpo = vec![0u8; tamanho];
+            conn.read_exact(&mut corpo).unwrap();
+            let resposta =
+                r#"{"data":{},"message":"The requested resource wasn't found.","status":404}"#;
+            let resp = format!(
+                "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resposta.len(),
+                resposta
+            );
+            conn.write_all(resp.as_bytes()).unwrap();
+            (cabecalhos, String::from_utf8(corpo).unwrap())
+        });
+        // Porta 1: ninguém escuta, então só o socket responde
+        let client = cliente_em(Some(sock.as_path()), 3).unwrap();
+        let erro = enviar_meta(
+            &client,
+            "http://127.0.0.1:1",
+            "tok",
+            "abc123",
+            "2027-01-31",
+            "",
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            erro.contains("HTTP 404") && erro.contains("atualize o KeyHybrid"),
+            "{erro}"
+        );
+        let (cabecalhos, corpo) = servidor.join().unwrap();
+        assert!(cabecalhos.starts_with("post /api/keyhybrid/keys/abc123/meta "));
+        assert!(cabecalhos.contains("x-keyhybrid-token: tok"));
+        let enviado: serde_json::Value = serde_json::from_str(&corpo).unwrap();
+        // o gateway troca os dois campos juntos: campo ausente limparia a validade
+        assert_eq!(
+            enviado,
+            serde_json::json!({"expira_em": "2027-01-31", "escopo_provedor": ""})
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

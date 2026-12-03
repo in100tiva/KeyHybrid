@@ -172,7 +172,8 @@ test("monta o kh run para rodar o projeto sem o .env", () => {
 test("a tela não usa armazenamento do navegador nem console", () => {
   for (const file of ["../src/routes/+page.svelte", "../src/lib/envImport.ts", "../src/lib/providers.ts"]) {
     const src = readFileSync(new URL(file, import.meta.url), "utf8");
-    assert.doesNotMatch(src, /localStorage|sessionStorage|indexedDB|console\./, file);
+    // console.x, console?.x e console[...], com espaço ou quebra de linha; ignora o // de URL/comentário e o texto "console. A doc" do guia
+    assert.doesNotMatch(src, /localStorage|sessionStorage|indexedDB|(?<!\w)(?<!\/\/)console(?:\s*\??\.\s*[a-z_$\\[]|\s*\[)/, file);
   }
 });
 
