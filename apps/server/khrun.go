@@ -164,7 +164,9 @@ func runCmd(args []string) int {
 		// Só com gateway http:// (o único que o --proxy aceita) e sem KH_TOKEN/KEYHYBRID_TOKEN, que podem apontar para outro gateway: o token local do arquivo não vai para ele
 		if len(revelar) > 0 && strings.HasPrefix(strings.ToLower(gw), "http://") && strings.TrimSpace(os.Getenv("KH_TOKEN")) == "" && strings.TrimSpace(os.Getenv("KEYHYBRID_TOKEN")) == "" {
 			if local, err := os.ReadFile(cliTokenPath()); err == nil {
-				avisarProxy(os.Stderr, listAliases(khClientForGateway(gw), khHTTPBaseURL(gw), strings.TrimSpace(string(local))), namespace, revelar)
+				cli := khClientForGateway(gw)
+				cli.Timeout = 3 * time.Second // o aviso é opcional: não segura o comando pelos 30 s do cliente
+				avisarProxy(os.Stderr, listAliases(cli, khHTTPBaseURL(gw), strings.TrimSpace(string(local))), namespace, revelar)
 			}
 		}
 	}
