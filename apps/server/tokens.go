@@ -433,7 +433,7 @@ func bindTokenRoutes(app core.App, cliToken, revealToken string, regGET func(str
 		// Trava antes da validação: escopo reveal exige o .reveal.token no cabeçalho próprio
 		actor := "local-cli"
 		if temEscopoReveal(req.Scopes) {
-			if !revealTokenValid(evt.Request, revealToken) || evt.Request.Header.Get("Origin") != "" {
+			if !canalDoApp(evt.Request, revealToken) {
 				recordAudit(app, evt, "local-cli", "", "tokens.create", "", "", http.StatusForbidden)
 				return evt.ForbiddenError("O escopo reveal exige também o token de revelação (X-KeyHybrid-Reveal-Token)", nil)
 			}

@@ -6,6 +6,10 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o 
 
 ## [Não publicado]
 
+### Adicionado
+
+- **Detalhe na auditoria** ([#86](https://github.com/in100tiva/KeyHybrid/issues/86)): `audit_events` ganha o campo `detail` (JSON), com migração para os cofres que já existem. O `GET /api/keyhybrid/audit` passa a aceitar também o token de revelação (`X-KeyHybrid-Reveal-Token`, sem `Origin`) e devolve `detail` só nesse caso; só com o `.cli.token`, a resposta sai sem `detail`.
+
 ## [0.3.0] - 2026-12-02
 
 ### Adicionado

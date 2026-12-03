@@ -289,6 +289,12 @@ func revealTokenValid(r *http.Request, token string) bool {
 	return token != "" && subtle.ConstantTimeCompare([]byte(got), []byte(token)) == 1
 }
 
+// canalDoApp exige o token de revelação no cabeçalho próprio e nenhum Origin. Prova só a posse do .reveal.token: o kh run e o kh token create também o enviam.
+// Passam por aqui o escopo reveal no POST /tokens e o detail do GET /audit.
+func canalDoApp(r *http.Request, revealToken string) bool {
+	return revealTokenValid(r, revealToken) && r.Header.Get("Origin") == ""
+}
+
 func tokenValid(r *http.Request, token string) bool {
 	if token == "" {
 		return false
