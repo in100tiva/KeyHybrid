@@ -13,6 +13,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"slices"
 	"strconv"
@@ -557,6 +558,39 @@ func splitCSVAllowEmpty(raw string) []string {
 	return out
 }
 
+// postarToken e revogarToken servem ao kh token e ao kh run --proxy; a mensagem de erro fica com quem chama
+func postarToken(gw, token, revealTok string, payload map[string]any) (int, []byte, error) {
+	rawBody, _ := json.Marshal(payload)
+	req, err := http.NewRequest(http.MethodPost, khHTTPBaseURL(gw)+"/api/keyhybrid/tokens", bytes.NewReader(rawBody))
+	if err != nil {
+		return 0, nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if revealTok != "" {
+		req.Header.Set("X-KeyHybrid-Reveal-Token", revealTok)
+	}
+	return enviarComToken(gw, token, req)
+}
+
+func revogarToken(gw, token, id string) (int, []byte, error) {
+	req, err := http.NewRequest(http.MethodDelete, khHTTPBaseURL(gw)+"/api/keyhybrid/tokens/"+url.PathEscape(id), nil)
+	if err != nil {
+		return 0, nil, err
+	}
+	return enviarComToken(gw, token, req)
+}
+
+func enviarComToken(gw, token string, req *http.Request) (int, []byte, error) {
+	req.Header.Set("X-KeyHybrid-Token", token)
+	resp, err := khClientForGateway(gw).Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer resp.Body.Close()
+	corpo, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	return resp.StatusCode, corpo, nil
+}
+
 func tokenCreateCmd(args []string, out io.Writer) int {
 	var name, scopesRaw, namespacesRaw, aliasesRaw, expiresAt string
 	var hasNamespaces, hasAliases, asJSON bool
@@ -663,26 +697,13 @@ func tokenCreateCmd(args []string, out io.Writer) int {
 	if code != 0 {
 		return code
 	}
-	rawBody, _ := json.Marshal(payload)
-	req, err := http.NewRequest(http.MethodPost, khHTTPBaseURL(gw)+"/api/keyhybrid/tokens", bytes.NewReader(rawBody))
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "kh token: gateway inválido")
-		return 2
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-KeyHybrid-Token", token)
-	if revealTok != "" {
-		req.Header.Set("X-KeyHybrid-Reveal-Token", revealTok)
-	}
-	resp, err := khClientForGateway(gw).Do(req)
+	status, respBytes, err := postarToken(gw, token, revealTok, payload)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "kh token: KeyHybrid não está respondendo em", gw)
 		return 1
 	}
-	defer resp.Body.Close()
-	respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
-		fmt.Fprintf(os.Stderr, "kh token create: gateway respondeu HTTP %d: %s\n", resp.StatusCode, strings.TrimSpace(string(respBytes)))
+	if status != http.StatusCreated && status != http.StatusOK {
+		fmt.Fprintf(os.Stderr, "kh token create: gateway respondeu HTTP %d: %s\n", status, strings.TrimSpace(string(respBytes)))
 		return 1
 	}
 
@@ -786,21 +807,13 @@ func tokenRevokeCmd(args []string, out io.Writer) int {
 	if code != 0 {
 		return code
 	}
-	req, err := http.NewRequest(http.MethodDelete, khHTTPBaseURL(gw)+"/api/keyhybrid/tokens/"+id, nil)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "kh token: gateway inválido")
-		return 2
-	}
-	req.Header.Set("X-KeyHybrid-Token", token)
-	resp, err := khClientForGateway(gw).Do(req)
+	status, respBytes, err := revogarToken(gw, token, id)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "kh token: KeyHybrid não está respondendo em", gw)
 		return 1
 	}
-	defer resp.Body.Close()
-	respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if resp.StatusCode != http.StatusOK {
-		fmt.Fprintf(os.Stderr, "kh token revoke: gateway respondeu HTTP %d: %s\n", resp.StatusCode, strings.TrimSpace(string(respBytes)))
+	if status != http.StatusOK {
+		fmt.Fprintf(os.Stderr, "kh token revoke: gateway respondeu HTTP %d: %s\n", status, strings.TrimSpace(string(respBytes)))
 		return 1
 	}
 	if asJSON {
