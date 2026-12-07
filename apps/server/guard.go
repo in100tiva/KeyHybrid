@@ -10,6 +10,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path"
@@ -32,6 +33,7 @@ type ServerConfig struct {
 	UnixSocket          string
 	AllowedHosts        []string
 	RequireScopedTokens bool
+	RemoteMinimal       bool // #105: pedido que não é local só alcança /proxy, /v1, a listagem e o health; os três primeiros só com kh_st_
 	TLSCert             string
 	TLSKey              string
 	TLSClientCA         string
@@ -104,15 +106,19 @@ var allowedOrigins = map[string]bool{
 
 // rotaPermitida diz se o caminho é do gateway: /api/keyhybrid/*, /v1/*, /proxy/*, o chat
 // legado /api/ai/proxy/chat e o /api/health do healthcheck do container.
+//
+// A rota liberada precisa estar também no caminho como chegou (cru): o roteador separa os segmentos antes de decodificar,
+// então em /api/collections/x/..%2F..%2F..%2Fv1%2Fy ele casa a rota nativa e o path.Clean, sozinho, veria /v1/y.
 func rotaPermitida(p string) bool {
+	cru := p
 	p = path.Clean("/" + p)
 	switch p {
 	case "/v1", "/api/health", "/api/ai/proxy/chat":
-		return true
+		return p == strings.TrimSuffix(cru, "/")
 	}
 	for _, prefixo := range []string{"/api/keyhybrid/", "/v1/", "/proxy/"} {
 		if strings.HasPrefix(p, prefixo) {
-			return true
+			return strings.HasPrefix(cru, prefixo)
 		}
 	}
 	return false
@@ -168,6 +174,59 @@ func requestHostAllowed(r *http.Request, cfg ServerConfig) bool {
 		return true
 	}
 	return hostAllowedWithExtras(r.Host, cfg.AllowedHosts)
+}
+
+// Cabeçalhos que proxy reverso e túnel acrescentam ao repassar um pedido de fora
+var cabecalhosDeEncaminhamento = map[string]bool{
+	"forwarded": true, "via": true, "x-real-ip": true, "true-client-ip": true, "cf-connecting-ip": true,
+}
+
+// pedidoLocal diz se o pedido nasceu na máquina do gateway: Host loopback, nenhum cabeçalho de encaminhamento e
+// Unix socket ou par TCP loopback. Proxy reverso na mesma máquina também chega de 127.0.0.1 (ou pelo socket): o que o
+// denuncia é o Host de fora ou o cabeçalho que ele acrescenta. Na dúvida o pedido é de fora.
+// Limite: um encaminhador que não acrescenta cabeçalho (túnel TCP, proxy sem X-Forwarded-For) repassa o Host que o
+// cliente escolher, e o pedido de fora com Host loopback passa por local. Está no SECURITY.md.
+func pedidoLocal(r *http.Request) bool {
+	if r == nil || !hostAllowed(r.Host) {
+		return false
+	}
+	for k := range r.Header {
+		if lk := strings.ToLower(k); cabecalhosDeEncaminhamento[lk] || strings.HasPrefix(lk, "x-forwarded-") {
+			return false
+		}
+	}
+	if isUnixSocketRequest(r) {
+		return true
+	}
+	par, err := netip.ParseAddrPort(r.RemoteAddr)
+	return err == nil && par.Addr().Unmap().IsLoopback()
+}
+
+// rotaRemotaPermitida é a superfície do --remote-minimal para quem vem de fora: /proxy, /v1, health e a listagem
+// (GET /api/keyhybrid/keys). Cadastro, tokens, auditoria, eventos, aprovações, /reveal e o chat legado ficam só locais.
+// Como em rotaPermitida, a rota liberada precisa estar no caminho cru: /api/keyhybrid/tokens/..%2F..%2F..%2Fv1%2Fx não passa.
+func rotaRemotaPermitida(metodo, p string) bool {
+	cru := p
+	p = path.Clean("/" + p)
+	if p == strings.TrimSuffix(cru, "/") {
+		switch p {
+		case "/v1", "/api/health", "/api/keyhybrid/health":
+			return true
+		case "/api/keyhybrid/keys":
+			return metodo == http.MethodGet
+		}
+	}
+	for _, prefixo := range []string{"/v1/", "/proxy/"} {
+		if strings.HasPrefix(p, prefixo) {
+			return strings.HasPrefix(cru, prefixo)
+		}
+	}
+	return false
+}
+
+// soEscopado: modo estrito, ou pedido de fora no --remote-minimal. Nos dois o token local e o Bearer kh-<alias> não valem.
+func soEscopado(cfg ServerConfig, r *http.Request) bool {
+	return cfg.RequireScopedTokens || (cfg.RemoteMinimal && !pedidoLocal(r))
 }
 
 func originAllowed(origin, host string) bool {
@@ -436,8 +495,8 @@ func v1AuthWithConfig(
 
 	candidate := extractRequestToken(r)
 
-	// Modo estrito multi-app: desativa bypass kh-<alias>, nunca lista aliases no 404, exige kh_st_* com escopo v1
-	if cfg.RequireScopedTokens {
+	// Modo estrito multi-app (ou pedido de fora no --remote-minimal): desativa bypass kh-<alias>, nunca lista aliases no 404, exige kh_st_* com escopo v1
+	if soEscopado(cfg, r) {
 		if !strings.HasPrefix(candidate, scopedTokenPrefix) {
 			return "", nil, http.StatusUnauthorized, map[string]any{
 				"message": "Modo estrito ativo: informe um scoped token kh_st_* válido com escopo v1",

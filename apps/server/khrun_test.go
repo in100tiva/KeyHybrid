@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 )
@@ -239,5 +240,102 @@ func conferirMensagem(t *testing.T, msg string, espera []string, proibidos ...st
 		if strings.Contains(msg, p) {
 			t.Errorf("mensagem vazou %q:\n%s", p, msg)
 		}
+	}
+}
+
+// KH_TOKEN_SCOPED=1: o kh run manda o token do ambiente em X-KeyHybrid-Token mesmo sem enxergar o prefixo kh_st_.
+func TestKhRunTokenEscopadoForcado(t *testing.T) {
+	var mu sync.Mutex
+	var vistos []http.Header
+	recusar := 0 // status da recusa; 0 = atende
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		vistos = append(vistos, r.Header.Clone())
+		negar := recusar
+		mu.Unlock()
+		if negar != 0 {
+			w.WriteHeader(negar)
+			return
+		}
+		_, _ = io.WriteString(w, `{"secrets":{"ia":"valor"}}`)
+	}))
+	defer gw.Close()
+	ultimo := func() (escopado, revelacao string, n int) {
+		mu.Lock()
+		defer mu.Unlock()
+		if len(vistos) == 0 {
+			return "", "", 0
+		}
+		h := vistos[len(vistos)-1]
+		return h.Get("X-KeyHybrid-Token"), h.Get("X-KeyHybrid-Reveal-Token"), len(vistos)
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("KEYHYBRID_HOME", home)
+	t.Setenv("KH_GATEWAY", gw.URL)
+	t.Setenv("KH_TOKEN", "")
+	t.Setenv("KEYHYBRID_TOKEN", "")
+	t.Setenv("KH_TOKEN_SCOPED", "")
+	const marcador = "MARCADOR_TROCADO_NO_TRANSPORTE"
+	const escopado = "kh_st_abcdefghijklmno_0123456789abcdef0123456789abcdef"
+
+	// Sem a opção nada muda: token sem prefixo vai no cabeçalho de revelação, kh_st_ no do token
+	if _, code := revealSecrets(io.Discard, gw.URL, marcador, []string{"ia"}); code != 0 {
+		t.Fatalf("revealSecrets sem a opção: code %d", code)
+	}
+	if e, r, _ := ultimo(); e != "" || r != marcador {
+		t.Fatalf("sem a opção: X-KeyHybrid-Token=%q X-KeyHybrid-Reveal-Token=%q", e, r)
+	}
+	if _, code := revealSecrets(io.Discard, gw.URL, escopado, []string{"ia"}); code != 0 {
+		t.Fatalf("revealSecrets com kh_st_: code %d", code)
+	}
+	if e, r, _ := ultimo(); e != escopado || r != "" {
+		t.Fatalf("kh_st_: X-KeyHybrid-Token=%q X-KeyHybrid-Reveal-Token=%q", e, r)
+	}
+
+	// Com a opção, o marcador vai no cabeçalho do token escopado e nunca no de revelação
+	t.Setenv("KH_TOKEN_SCOPED", "1")
+	got, code := revealSecrets(io.Discard, gw.URL, marcador, []string{"ia"})
+	if code != 0 || got["ia"] != "valor" {
+		t.Fatalf("revealSecrets com KH_TOKEN_SCOPED=1: %v, %d", got, code)
+	}
+	if e, r, _ := ultimo(); e != marcador || r != "" {
+		t.Fatalf("KH_TOKEN_SCOPED=1: X-KeyHybrid-Token=%q X-KeyHybrid-Reveal-Token=%q", e, r)
+	}
+
+	// 401 de token escopado: a mensagem não manda reiniciar o serviço nem repete o token
+	// 403 (sem escopo reveal, ou /reveal fechado pelo --remote-minimal): aponta o /proxy, não o journalctl do serviço
+	for status, quer := range map[int]string{http.StatusUnauthorized: "token escopado recusado", http.StatusForbidden: "--remote-minimal"} {
+		mu.Lock()
+		recusar = status
+		mu.Unlock()
+		var msg bytes.Buffer
+		if _, code := revealSecrets(&msg, gw.URL, marcador, []string{"ia"}); code != 1 {
+			t.Fatalf("%d com token escopado: code %d", status, code)
+		}
+		if m := msg.String(); !strings.Contains(m, quer) || strings.Contains(m, "systemctl") || strings.Contains(m, "journalctl") || strings.Contains(m, marcador) {
+			t.Fatalf("mensagem do %d de token escopado: %q", status, m)
+		}
+	}
+	mu.Lock()
+	recusar = 0
+	mu.Unlock()
+
+	// Sem KH_TOKEN/KEYHYBRID_TOKEN a opção é erro de uso: o arquivo do token de revelação não vai no cabeçalho errado
+	_ = os.MkdirAll(filepath.Join(home, ".keyhybrid"), 0700)
+	_ = os.WriteFile(revealTokenPath(), []byte("token-de-revelacao-do-arquivo\n"), 0600)
+	_, _, antes := ultimo()
+	code, stderr := capturarStderr(t, func() int { return runCmd([]string{"--env", "X=ia", "--", "nao-roda"}) })
+	if _, _, depois := ultimo(); code != 2 || depois != antes || !strings.Contains(stderr, "KH_TOKEN_SCOPED") {
+		t.Fatalf("KH_TOKEN_SCOPED=1 sem token no ambiente: code=%d pedidos=%d stderr=%q", code, depois-antes, stderr)
+	}
+
+	// --proxy emite o token do filho com o token local: com token escopado forçado, recusa antes de falar com o gateway
+	t.Setenv("KH_TOKEN", marcador)
+	_, _, antes = ultimo()
+	var codeProxy int
+	_, stderr = capturarStderr(t, func() int { _, _, codeProxy = gatewayDoProxy("", []string{"ia"}); return codeProxy })
+	if _, _, depois := ultimo(); codeProxy != 2 || depois != antes || strings.Contains(stderr, marcador) {
+		t.Fatalf("--proxy com KH_TOKEN_SCOPED=1: code=%d pedidos=%d stderr=%q", codeProxy, depois-antes, stderr)
 	}
 }

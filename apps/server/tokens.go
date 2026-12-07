@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -15,6 +16,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -57,6 +59,53 @@ type ServiceToken struct {
 	RateLimitRPM int      `json:"rate_limit_rpm"`
 	CreatedAt    string   `json:"created_at,omitempty"`
 	CreatedBy    string   `json:"created_by,omitempty"`
+	// Restrições do /proxy (#105). Vazio = sem restrição: é o oposto de Namespaces e Aliases, onde vazio nega tudo
+	AllowedMethods []string `json:"allowed_methods,omitempty"`
+	AllowedPaths   []string `json:"allowed_paths,omitempty"`
+	// restrição gravada que não dá para ler: o token não autentica, em vez de virar token sem restrição
+	RestricaoIlegivel bool `json:"restriction_unreadable,omitzero"` // omitzero: o evt.JSON usa json/v2, onde omitempty não omite false
+}
+
+// Verbos que um token pode listar em allowed_methods. TRACE, CONNECT e TRACK o /proxy recusa sempre, e OPTIONS o
+// gateway responde sozinho (204), sem chegar ao provedor.
+var metodosDeToken = []string{http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete}
+
+// Prefixo de rota do token: começa com "/", só caracteres que nunca precisam de escape
+var prefixoDeRotaRe = regexp.MustCompile(`^/[A-Za-z0-9._~/-]{0,255}$`)
+
+// AllowsMethod confere um verbo (o real ou um override) contra allowed_methods, sem diferenciar caixa.
+func (t *ServiceToken) AllowsMethod(metodo string) bool {
+	if t == nil || t.RestricaoIlegivel {
+		return false
+	}
+	m := strings.ToUpper(strings.TrimSpace(metodo))
+	return len(t.AllowedMethods) == 0 || m == "" || slices.Contains(t.AllowedMethods, m)
+}
+
+// AllowsPath confere o caminho que vai ao provedor (escapado, sem a barra inicial) contra allowed_paths, por segmento
+// inteiro: "/api/v1/issues" libera "api/v1/issues" e "api/v1/issues/123", nunca "api/v1/issues-admin".
+// A comparação é sobre o texto: o trecho do prefixo escrito com percent-encoding não casa (recusa, nunca libera).
+// Quem chama já barrou "..", "//" e %2f/%2e/%5c (buildProxyTarget). Aqui cai também o que uma pilha no provedor pode
+// ler como "..": ";" e %3b (servlet lê "..;" como ".."), %25 (dupla decodificação) e segmento que começa com "..".
+func (t *ServiceToken) AllowsPath(rest string) bool {
+	if t == nil || t.RestricaoIlegivel {
+		return false
+	}
+	if len(t.AllowedPaths) == 0 {
+		return true
+	}
+	if low := strings.ToLower(rest); strings.Contains(rest, ";") || strings.Contains(low, "%3b") || strings.Contains(low, "%25") ||
+		strings.HasPrefix(rest, "..") || strings.Contains(rest, "/..") {
+		return false
+	}
+	caminho := "/" + rest
+	for _, prefixo := range t.AllowedPaths {
+		base := strings.TrimRight(prefixo, "/")
+		if caminho == base || strings.HasPrefix(caminho, base+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 func (t *ServiceToken) HasScope(scope string) bool {
@@ -215,14 +264,29 @@ func vincularBootstrapServiceTokens(app core.App) {
 			col.Fields.Add(&core.NumberField{Name: "rate_limit_rpm", OnlyInt: true})
 			col.Fields.Add(&core.TextField{Name: "created_at"})
 			col.Fields.Add(&core.TextField{Name: "created_by"})
+			col.Fields.Add(&core.JSONField{Name: "allowed_methods"})
+			col.Fields.Add(&core.JSONField{Name: "allowed_paths"})
 			col.AddIndex("idx_service_tokens_hash", true, "token_hash", "")
 			if err := app.Save(col); err != nil {
 				log.Printf("[KeyHybrid] Erro ao criar coleção service_tokens: %v\n", err)
 			}
-		} else if existente.Fields.GetByName("created_by") == nil {
-			existente.Fields.Add(&core.TextField{Name: "created_by"})
-			if err := app.Save(existente); err != nil {
-				return fmt.Errorf("service_tokens: falha ao migrar created_by: %w", err)
+		} else {
+			// cofre antigo ganha as colunas que faltam; sem elas o Save do token descartaria a restrição em silêncio
+			faltam := false
+			if existente.Fields.GetByName("created_by") == nil {
+				existente.Fields.Add(&core.TextField{Name: "created_by"})
+				faltam = true
+			}
+			for _, campo := range []string{"allowed_methods", "allowed_paths"} {
+				if existente.Fields.GetByName(campo) == nil {
+					existente.Fields.Add(&core.JSONField{Name: campo})
+					faltam = true
+				}
+			}
+			if faltam {
+				if err := app.Save(existente); err != nil {
+					return fmt.Errorf("service_tokens: falha ao migrar colunas: %w", err)
+				}
 			}
 		}
 		if _, err := revogarTokensRevealAntigos(app); err != nil {
@@ -270,18 +334,39 @@ func getRecordStringSlice(rec *core.Record, field string) []string {
 	return out
 }
 
+// restricaoDoRegistro lê allowed_methods/allowed_paths. Coluna vazia, null ou [] = sem restrição (token anterior ao campo);
+// qualquer outra coisa que não seja lista de textos devolve ok=false, e o token deixa de autenticar.
+func restricaoDoRegistro(rec *core.Record, field string) (lista []string, ok bool) {
+	raw := strings.TrimSpace(rec.GetString(field))
+	if raw == "" || raw == "null" {
+		return nil, true
+	}
+	if err := json.Unmarshal([]byte(raw), &lista); err != nil {
+		return nil, false
+	}
+	return lista, true
+}
+
 func recordToServiceToken(rec *core.Record) *ServiceToken {
+	metodos, okM := restricaoDoRegistro(rec, "allowed_methods")
+	caminhos, okC := restricaoDoRegistro(rec, "allowed_paths")
+	// Item que a criação recusaria (null, "", "//", "..", verbo desconhecido) também é ilegível: em allowed_paths um "" liberaria tudo
+	okM = okM && !slices.ContainsFunc(metodos, func(m string) bool { return !slices.Contains(metodosDeToken, m) })
+	okC = okC && !slices.ContainsFunc(caminhos, func(p string) bool { return !prefixoDeRotaValido(p) })
 	return &ServiceToken{
-		ID:           rec.Id,
-		Name:         rec.GetString("name"),
-		Scopes:       getRecordStringSlice(rec, "scopes"),
-		Namespaces:   getRecordStringSlice(rec, "namespaces"),
-		Aliases:      getRecordStringSlice(rec, "aliases"),
-		ExpiresAt:    rec.GetString("expires_at"),
-		RevokedAt:    rec.GetString("revoked_at"),
-		RateLimitRPM: int(rec.GetFloat("rate_limit_rpm")),
-		CreatedAt:    rec.GetString("created_at"),
-		CreatedBy:    rec.GetString("created_by"),
+		ID:                rec.Id,
+		Name:              rec.GetString("name"),
+		Scopes:            getRecordStringSlice(rec, "scopes"),
+		Namespaces:        getRecordStringSlice(rec, "namespaces"),
+		Aliases:           getRecordStringSlice(rec, "aliases"),
+		ExpiresAt:         rec.GetString("expires_at"),
+		RevokedAt:         rec.GetString("revoked_at"),
+		RateLimitRPM:      int(rec.GetFloat("rate_limit_rpm")),
+		CreatedAt:         rec.GetString("created_at"),
+		CreatedBy:         rec.GetString("created_by"),
+		AllowedMethods:    metodos,
+		AllowedPaths:      caminhos,
+		RestricaoIlegivel: !okM || !okC,
 	}
 }
 
@@ -315,16 +400,74 @@ func authenticateScopedToken(app core.App, raw string) (*ServiceToken, int, stri
 	if !globalTokenLimiter.allow(rec.Id, rpm, time.Now()) {
 		return nil, http.StatusTooManyRequests, "limite de requisições por minuto excedido"
 	}
-	return recordToServiceToken(rec), 0, ""
+	tok := recordToServiceToken(rec)
+	if tok.RestricaoIlegivel {
+		log.Printf("[KeyHybrid] token escopado %s recusado: allowed_methods/allowed_paths gravados não são lista de textos\n", rec.Id)
+		return nil, http.StatusUnauthorized, "token escopado inválido"
+	}
+	return tok, 0, ""
 }
 
 type tokenCreateRequest struct {
-	Name         string   `json:"name"`
-	Scopes       []string `json:"scopes"`
-	Namespaces   []string `json:"namespaces"`
-	Aliases      []string `json:"aliases"`
-	ExpiresAt    string   `json:"expires_at"`
-	RateLimitRPM int      `json:"rate_limit_rpm"`
+	Name           string   `json:"name"`
+	Scopes         []string `json:"scopes"`
+	Namespaces     []string `json:"namespaces"`
+	Aliases        []string `json:"aliases"`
+	ExpiresAt      string   `json:"expires_at"`
+	RateLimitRPM   int      `json:"rate_limit_rpm"`
+	AllowedMethods []string `json:"allowed_methods"`
+	AllowedPaths   []string `json:"allowed_paths"`
+}
+
+// prefixoDeRotaValido é a forma aceita em allowed_paths, na criação e na leitura do cofre. Segmento que começa com ".."
+// fica de fora porque o AllowsPath recusa todo caminho assim: o prefixo nunca liberaria nada.
+func prefixoDeRotaValido(p string) bool {
+	if !prefixoDeRotaRe.MatchString(p) || strings.Contains(p, "//") {
+		return false
+	}
+	for _, seg := range strings.Split(p, "/") {
+		if seg == "." || strings.HasPrefix(seg, "..") {
+			return false
+		}
+	}
+	return true
+}
+
+// validarRestricoesDoToken normaliza allowed_methods (maiúsculas, sem repetição) e allowed_paths. As duas só restringem o
+// /proxy: com outro escopo de uso (v1, reveal, write) o pedido é recusado, para o token não parecer somente leitura sem ser.
+func validarRestricoesDoToken(req *tokenCreateRequest) error {
+	var metodos []string
+	for _, m := range req.AllowedMethods {
+		m = strings.ToUpper(strings.TrimSpace(m))
+		if !slices.Contains(metodosDeToken, m) {
+			return fmt.Errorf("verbo inválido em allowed_methods: %q (use: %s)", m, strings.Join(metodosDeToken, ", "))
+		}
+		if !slices.Contains(metodos, m) {
+			metodos = append(metodos, m)
+		}
+	}
+	var caminhos []string
+	for _, p := range req.AllowedPaths {
+		p = strings.TrimSpace(p)
+		if !prefixoDeRotaValido(p) {
+			return fmt.Errorf("prefixo inválido em allowed_paths: %q (comece com / e use letras, números, ponto, traço, sublinhado, til ou /; nenhum segmento pode ser . nem começar com ..)", p)
+		}
+		if !slices.Contains(caminhos, p) {
+			caminhos = append(caminhos, p)
+		}
+	}
+	if len(metodos) > 0 || len(caminhos) > 0 {
+		if !slices.Contains(req.Scopes, "proxy") {
+			return errors.New("allowed_methods e allowed_paths só restringem o /proxy: inclua o escopo proxy")
+		}
+		for _, s := range req.Scopes {
+			if s != "proxy" && s != "list" {
+				return fmt.Errorf("allowed_methods e allowed_paths só restringem o /proxy: tire o escopo %s (ele continuaria sem restrição) ou crie outro token para ele", s)
+			}
+		}
+	}
+	req.AllowedMethods, req.AllowedPaths = metodos, caminhos
+	return nil
 }
 
 func validateTokenCreateRequest(req *tokenCreateRequest) error {
@@ -400,7 +543,7 @@ func validateTokenCreateRequest(req *tokenCreateRequest) error {
 	if req.RateLimitRPM < 0 {
 		return errors.New("rate_limit_rpm não pode ser negativo")
 	}
-	return nil
+	return validarRestricoesDoToken(req)
 }
 
 func bindTokenRoutes(app core.App, cliToken, revealToken string, regGET func(string, func(*core.RequestEvent) error), regPOST func(string, func(*core.RequestEvent) error), regDELETE func(string, func(*core.RequestEvent) error)) {
@@ -469,6 +612,12 @@ func bindTokenRoutes(app core.App, cliToken, revealToken string, regGET func(str
 		rec.Set("rate_limit_rpm", req.RateLimitRPM)
 		rec.Set("created_at", now)
 		rec.Set("created_by", actor)
+		rec.Set("allowed_methods", req.AllowedMethods)
+		rec.Set("allowed_paths", req.AllowedPaths)
+		// O Set ignora coluna que não existe e o Save volta nil: sem conferir, o token pedido com restrição nasceria sem ela
+		if gravado := recordToServiceToken(rec); !slices.Equal(gravado.AllowedMethods, req.AllowedMethods) || !slices.Equal(gravado.AllowedPaths, req.AllowedPaths) {
+			return evt.InternalServerError("Cofre sem as colunas de restrição do token; reinicie o gateway para migrar", nil)
+		}
 
 		if err := app.Save(rec); err != nil {
 			return evt.InternalServerError("Erro ao salvar token de serviço", err)
@@ -486,6 +635,9 @@ func bindTokenRoutes(app core.App, cliToken, revealToken string, regGET func(str
 			"expires_at":     req.ExpiresAt,
 			"rate_limit_rpm": req.RateLimitRPM,
 			"created_at":     now,
+			// sempre lista, nunca null: [] = sem restrição
+			"allowed_methods": append([]string{}, req.AllowedMethods...),
+			"allowed_paths":   append([]string{}, req.AllowedPaths...),
 		})
 	})
 
@@ -542,7 +694,9 @@ func usoToken(motivo string) int {
 		fmt.Fprintln(os.Stderr, "kh token:", motivo)
 	}
 	fmt.Fprintln(os.Stderr, "uso:")
-	fmt.Fprintln(os.Stderr, "  kh token create --name NOME --scopes s1,s2 [--namespaces ns1,ns2] [--aliases a1,a2] [--rpm N] [--expires-at RFC3339] [--json]")
+	fmt.Fprintln(os.Stderr, "  kh token create --name NOME --scopes s1,s2 [--namespaces ns1,ns2] [--aliases a1,a2] [--rpm N] [--expires-at RFC3339]")
+	fmt.Fprintln(os.Stderr, "                  [--read-only | --methods GET,HEAD] [--paths /prefixo1,/prefixo2] [--json]")
+	fmt.Fprintln(os.Stderr, "    --read-only, --methods e --paths restringem o /proxy (só com escopo proxy, sozinho ou com list); --read-only = --methods GET,HEAD")
 	fmt.Fprintln(os.Stderr, "    com escopo reveal, a 1ª linha do stdin é o token de revelação (ex.: kh token create ... < arquivo)")
 	fmt.Fprintln(os.Stderr, "  kh token list [--json]")
 	fmt.Fprintln(os.Stderr, "  kh token revoke <id> [--json]")
@@ -592,8 +746,8 @@ func enviarComToken(gw, token string, req *http.Request) (int, []byte, error) {
 }
 
 func tokenCreateCmd(args []string, out io.Writer) int {
-	var name, scopesRaw, namespacesRaw, aliasesRaw, expiresAt string
-	var hasNamespaces, hasAliases, asJSON bool
+	var name, scopesRaw, namespacesRaw, aliasesRaw, expiresAt, methodsRaw, pathsRaw string
+	var hasNamespaces, hasAliases, hasMethods, hasPaths, readOnly, asJSON bool
 	var rpm int
 
 	for i := 0; i < len(args); i++ {
@@ -653,6 +807,22 @@ func tokenCreateCmd(args []string, out io.Writer) int {
 				return usoToken("--rpm inválido: " + v)
 			}
 			rpm = n
+		case a == "--read-only":
+			readOnly = true
+		case a == "--methods" || strings.HasPrefix(a, "--methods="):
+			v, ok := val("--methods")
+			if !ok {
+				return usoToken("falta valor para --methods")
+			}
+			methodsRaw = v
+			hasMethods = true
+		case a == "--paths" || strings.HasPrefix(a, "--paths="):
+			v, ok := val("--paths")
+			if !ok {
+				return usoToken("falta valor para --paths")
+			}
+			pathsRaw = v
+			hasPaths = true
 		default:
 			return usoToken("opção desconhecida: " + a)
 		}
@@ -660,6 +830,9 @@ func tokenCreateCmd(args []string, out io.Writer) int {
 
 	if strings.TrimSpace(name) == "" || strings.TrimSpace(scopesRaw) == "" {
 		return usoToken("--name e --scopes são obrigatórios")
+	}
+	if readOnly && hasMethods {
+		return usoToken("use --read-only ou --methods, não os dois")
 	}
 
 	scopes := splitCSVAllowEmpty(scopesRaw)
@@ -676,6 +849,15 @@ func tokenCreateCmd(args []string, out io.Writer) int {
 	}
 	if expiresAt != "" {
 		payload["expires_at"] = expiresAt
+	}
+	if readOnly {
+		payload["allowed_methods"] = []string{http.MethodGet, http.MethodHead}
+	}
+	if hasMethods {
+		payload["allowed_methods"] = splitCSVAllowEmpty(methodsRaw)
+	}
+	if hasPaths {
+		payload["allowed_paths"] = splitCSVAllowEmpty(pathsRaw)
 	}
 
 	// Escopo reveal: o token de revelação vem na 1ª linha do stdin; sem ele, falha antes do gateway
@@ -707,18 +889,29 @@ func tokenCreateCmd(args []string, out io.Writer) int {
 		return 1
 	}
 
-	if asJSON {
-		_, _ = out.Write(append(bytes.TrimSpace(respBytes), '\n'))
-		return 0
-	}
 	var created struct {
-		ID    string `json:"id"`
-		Name  string `json:"name"`
-		Token string `json:"token"`
+		ID      string   `json:"id"`
+		Name    string   `json:"name"`
+		Token   string   `json:"token"`
+		Metodos []string `json:"allowed_methods"`
+		Rotas   []string `json:"allowed_paths"`
 	}
 	if json.Unmarshal(respBytes, &created) != nil {
 		fmt.Fprintln(os.Stderr, "kh token create: resposta inesperada do gateway")
 		return 1
+	}
+	// Gateway anterior ao #105 ignora os campos e devolve 201: sem esta conferência o token sairia sem a restrição pedida
+	if (readOnly || hasMethods) && len(created.Metodos) == 0 || hasPaths && len(created.Rotas) == 0 {
+		desfecho := "o token foi revogado"
+		if st, _, err := revogarToken(gw, token, created.ID); err != nil || st != http.StatusOK {
+			desfecho = "o token NÃO foi revogado e está ativo sem restrição; revogue com: kh token revoke " + created.ID
+		}
+		fmt.Fprintf(os.Stderr, "kh token create: o gateway em execução não aplicou --read-only/--methods/--paths (versão anterior?); %s. Atualize e reinicie o gateway\n", desfecho)
+		return 1
+	}
+	if asJSON {
+		_, _ = out.Write(append(bytes.TrimSpace(respBytes), '\n'))
+		return 0
 	}
 	fmt.Fprintf(out, "id: %s\nname: %s\ntoken: %s\n", created.ID, created.Name, created.Token)
 	return 0
@@ -763,17 +956,20 @@ func tokenListCmd(args []string, out io.Writer) int {
 		return 1
 	}
 	tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "ID\tNOME\tESCOPOS\tNAMESPACES\tALIASES\tRPM\tSTATUS")
+	// "*" nas duas últimas colunas = sem restrição de verbo ou de rota no /proxy
+	fmt.Fprintln(tw, "ID\tNOME\tESCOPOS\tNAMESPACES\tALIASES\tRPM\tSTATUS\tVERBOS\tROTAS")
 	for _, it := range items {
 		st := "ativo"
 		if it.RevokedAt != "" {
 			st = "revogado"
+		} else if it.RestricaoIlegivel {
+			st = "ilegível" // allowed_methods/allowed_paths gravados fora do formato: o token não autentica
 		} else if it.ExpiresAt != "" {
 			if exp, err := time.Parse(time.RFC3339Nano, it.ExpiresAt); err == nil && !time.Now().UTC().Before(exp) {
 				st = "expirado"
 			}
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%d\t%s\n",
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\n",
 			it.ID,
 			it.Name,
 			strings.Join(it.Scopes, ","),
@@ -781,6 +977,8 @@ func tokenListCmd(args []string, out io.Writer) int {
 			strings.Join(it.Aliases, ","),
 			it.RateLimitRPM,
 			st,
+			cmp.Or(strings.Join(it.AllowedMethods, ","), "*"),
+			cmp.Or(strings.Join(it.AllowedPaths, ","), "*"),
 		)
 	}
 	_ = tw.Flush()

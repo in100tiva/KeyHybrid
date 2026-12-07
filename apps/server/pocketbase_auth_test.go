@@ -67,10 +67,12 @@ func TestRotasNativasDoPocketBaseRespondem404(t *testing.T) {
 		"/api/collections/vault_keys/records":  true,
 		"/api/superusers":                      true,
 		"/api/collections/_superusers/records": true,
-		"/api/keyhybrid/health":                false,
-		"/api/health":                          false,
-		"/v1/models":                           false,
-		"/proxy/supabase/v1/projects":          false,
+		// o mux casa a rota nativa pelo caminho cru; decodificado e limpo, o caminho seria /v1/x (#105)
+		"/api/collections/_superusers/records/..%2F..%2F..%2F..%2Fv1%2Fx": true,
+		"/api/keyhybrid/health":       false,
+		"/api/health":                 false,
+		"/v1/models":                  false,
+		"/proxy/supabase/v1/projects": false,
 	}
 	for caminho, quer404 := range casos {
 		rec := httptest.NewRecorder()
@@ -88,6 +90,8 @@ func TestRotaPermitida(t *testing.T) {
 		"/v1x": false, "/api/keyhybrid": false, "/proxyx/a": false,
 		"/_/": false, "/api/files/x": false, "/api/realtime": false, "": false,
 		"/api/keyhybrid/" + ".." + "/superusers": false,
+		"/api/collections/x/../../../v1/y":       false, // ..%2F decodificado: o roteador casou /api/collections
+		"/v1/":                                   true, "/api/health/": true,
 	} {
 		if got := rotaPermitida(p); got != quer {
 			t.Errorf("rotaPermitida(%q) = %v, quer %v", p, got, quer)

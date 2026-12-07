@@ -26,6 +26,9 @@ pub struct KeySafeView {
     pub kind: Option<String>,
     #[serde(default)]
     pub base_url: Option<String>,
+    // Cabeçalho em que o gateway injeta a chave de serviço (#105): só vem com o token local
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_header: Option<String>,
     // Último uso/status do alias (#55): o gateway só devolve com o token local
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_used_at: Option<String>,
@@ -50,6 +53,12 @@ struct KeyCreatePayload {
     pub kind: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
+    // Autenticação da chave de serviço (#105). Ausentes: o gateway usa Authorization: Bearer.
+    // O prefixo vai como veio: o espaço final de "Bearer " conta e "" quer dizer sem prefixo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_header: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_prefix: Option<String>,
 }
 
 /// Socket do gateway no serviço de sistema. Só o root e o serviço criam arquivo em /run/keyhybrid,
@@ -172,6 +181,8 @@ pub async fn save_vault_key(
     default_model: String,
     kind: Option<String>,
     base_url: Option<String>,
+    auth_header: Option<String>,
+    auth_prefix: Option<String>,
 ) -> Result<KeySafeView, String> {
     assert_local_origin(&window)?;
     let clean_alias = alias.trim().to_string();
@@ -203,6 +214,8 @@ pub async fn save_vault_key(
         default_model,
         kind,
         base_url,
+        auth_header,
+        auth_prefix,
     };
 
     let resp = client
@@ -391,7 +404,8 @@ pub async fn update_vault_key_meta(
 #[cfg(all(test, unix))]
 mod tests {
     use super::{
-        HealthStatus, KeySafeView, cliente_em, enviar_meta, erro_da_meta, id_de_chave_valido,
+        HealthStatus, KeyCreatePayload, KeySafeView, cliente_em, enviar_meta, erro_da_meta,
+        id_de_chave_valido,
     };
     use std::io::{Read, Write};
     use std::os::unix::net::UnixListener;
@@ -458,6 +472,50 @@ mod tests {
         let antigo = r#"{"id":"abc123","alias":"ia","provider":"openrouter","masked_key":"m","virtual_token":"kh-ia","default_model":"m","active":false}"#;
         let v: KeySafeView = serde_json::from_str(antigo).unwrap();
         assert!(v.expira_em.is_none() && v.escopo_provedor.is_none() && v.aviso.is_none());
+    }
+
+    #[test]
+    fn payload_so_leva_auth_quando_informado() {
+        // É este struct que o save_vault_key entrega ao `.json(...)` do pedido
+        let payload = |auth_header: Option<&str>, auth_prefix: Option<&str>| {
+            serde_json::to_value(KeyCreatePayload {
+                alias: "plane".to_string(),
+                provider: "plane".to_string(),
+                secret_key: "plane_api_teste".to_string(),
+                default_model: String::new(),
+                kind: Some("service".to_string()),
+                base_url: Some("https://api.plane.so".to_string()),
+                auth_header: auth_header.map(str::to_string),
+                auth_prefix: auth_prefix.map(str::to_string),
+            })
+            .unwrap()
+        };
+        // Plane: o prefixo vazio tem de chegar como "", não sumir do JSON
+        let plane = payload(Some("X-API-Key"), Some(""));
+        assert_eq!(plane["auth_header"], "X-API-Key");
+        assert_eq!(plane["auth_prefix"], "");
+        // o espaço final do prefixo conta: nada de trim no caminho
+        let token = payload(Some("Authorization"), Some("Token "));
+        assert_eq!(token["auth_prefix"], "Token ");
+        // sem os campos, o gateway usa o padrão Authorization: Bearer
+        let padrao = payload(None, None);
+        let campos = padrao.as_object().unwrap();
+        assert!(
+            !campos.contains_key("auth_header") && !campos.contains_key("auth_prefix"),
+            "{padrao}"
+        );
+    }
+
+    #[test]
+    fn key_safe_view_leva_o_cabecalho_de_auth() {
+        let com = r#"{"id":"abc123","alias":"plane","provider":"plane","masked_key":"m","virtual_token":"","default_model":"","active":false,"kind":"service","auth_header":"X-API-Key"}"#;
+        let v: KeySafeView = serde_json::from_str(com).unwrap();
+        let ida = serde_json::to_value(&v).unwrap();
+        assert_eq!(ida["auth_header"], "X-API-Key");
+        // listagem sem o campo continua lendo
+        let sem = r#"{"id":"abc123","alias":"ia","provider":"openrouter","masked_key":"m","virtual_token":"kh-ia","default_model":"m","active":false}"#;
+        let v: KeySafeView = serde_json::from_str(sem).unwrap();
+        assert!(v.auth_header.is_none());
     }
 
     #[test]

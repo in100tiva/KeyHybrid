@@ -32,6 +32,7 @@ Se preferir canal alternativo, abra uma issue **vazia** apenas dizendo "canal pr
 - Quebra do isolamento por alias (`kh-<alias>`) ou do token virtual.
 - Falhas na criptografia do cofre: AES-256-GCM, chave mestra, derivação/PIN, `Zeroize`.
 - Bypass das proteções do gateway: verificação de `Origin`, `Host` (DNS rebinding), `Sec-Fetch-Site`, `Cross-Origin-Resource-Policy` e a lista de rotas permitidas (`/api/keyhybrid/*`, `/v1/*`, `/proxy/*`, `/api/health`; o painel `/_/` e as APIs nativas do PocketBase respondem 404).
+- Bypass da superfície remota mínima (`--remote-minimal`): pedido de fora que alcança rota administrativa ou o `/reveal`, ou que entra sem token escopado; e bypass de `allowed_methods`/`allowed_paths` de um token escopado no `/proxy`.
 - Escalonamento de privilégio entre app desktop, gateway e CLI `kh run`.
 - Injeção de comando/SSRF no proxy multimodal ou nos endpoints internos.
 - Exposição de segredos em artefatos de release, imagens de container ou no `pb_data`.
@@ -142,6 +143,8 @@ O gateway grava dois tokens aleatórios (32 bytes em hex, `0600`) em `~/.keyhybr
 
 O `/reveal` recusa o `.cli.token` com `401` e continua recusando qualquer requisição com `Origin`. A comparação é em tempo constante nos dois casos.
 
+Com `--require-scoped-tokens`, o `/proxy` e o `/v1` recusam o `.cli.token` com `401`; ele segue valendo no cadastro, na listagem e na criação de tokens. Com `--remote-minimal`, um pedido de fora não entra com nenhum dos dois tokens locais ([Gateway exposto fora da máquina](#gateway-exposto-fora-da-máquina)).
+
 O `POST /api/keyhybrid/tokens` com escopo `reveal` (sem diferença de caixa ou espaço) exige os dois tokens: o `.cli.token` e o `.reveal.token` no cabeçalho `X-KeyHybrid-Reveal-Token`. Só com o `.cli.token`, ou vinda de navegador (`Origin`), a resposta é `403` e nada é gravado. Tokens `reveal` criados antes dessa trava são revogados uma vez, na primeira abertura do cofre por esta versão (subida do gateway, ou backup e restauração pelo app, inclusive a prévia), com aviso no stderr desse processo; confira com `kh token list`. Para voltar a usar a integração, recrie o token com `kh token create --scopes reveal`, passando o token de revelação na 1ª linha do stdin, na máquina do gateway.
 
 **Limite honesto:** dois processos do mesmo usuário não se separam por completo. Um processo que consiga ler `~/.keyhybrid/.reveal.token` (ou o `pb_data` e a chave mestra) ainda tira o cofre. A separação protege contra o uso do token que a documentação manda o agente usar no proxy e contra comandos óbvios (`vault-dump | cat`, `curl /reveal` com o `.cli.token`), por exemplo de um agente enganado por prompt injection. Agentes devem receber só o `.cli.token`, nunca o `.reveal.token`.
@@ -156,7 +159,41 @@ O `/proxy/<alias>` aceita um token escopado (`kh_st_…`) com escopo `proxy` em 
 
 Com token escopado, dá `400`: um `kh_st_` na query (cru ou codificado uma vez) ou em qualquer outro cabeçalho que seguiria ao provedor, e uma query com escape inválido. Assim, um `kh_st_` escrito por extenso (ou codificado uma vez na query) não segue ao provedor pela query nem pelos cabeçalhos. `TRACE`, `TRACK` e `CONNECT`, em qualquer caixa, também quando pedidos por `X-HTTP-Method-Override`, `X-HTTP-Method` ou `X-Method-Override` (inclusive em lista, com `_` no nome ou por `_method` na query), dão `405` em todo o `/proxy`, porque a resposta do `TRACE` devolveria o cabeçalho com a chave. Uma chamada ao `/proxy` dura no máximo 5 minutos, igual ao `/v1`.
 
-**Limite honesto:** a resposta do provedor chega inteira a quem chamou. Um endpoint do provedor que ecoe o cabeçalho de autenticação (mensagem de erro, rota de depuração) entrega a chave. Enquanto vale, o token escopado tem o poder da chave em qualquer caminho da `base_url` do alias; ele é limitado pelo `expires_at`, revogável e auditado. O caminho da URL e o corpo não são conferidos, nem um `kh_st_` codificado num cabeçalho ou codificado mais de uma vez na query: um token posto assim segue ao provedor. O caminho e a query, mesmo de uma chamada recusada, ficam no log de requisições do gateway em `pb_data`.
+**Verbos e prefixos de rota** ([#105](https://github.com/in100tiva/KeyHybrid/issues/105)). Um token com escopo `proxy` (sozinho ou com `list`) pode nascer com `allowed_methods` e `allowed_paths` (`kh token create --read-only`, `--methods`, `--paths`). Lista vazia quer dizer sem essa restrição, ao contrário de `namespaces` e `aliases`.
+
+- Verbo fora da lista dá `403`. A lista aceita `GET`, `HEAD`, `POST`, `PUT`, `PATCH` e `DELETE`; o `OPTIONS` o gateway responde sozinho e nunca segue ao provedor. Contam o verbo real e todo verbo pedido por `X-HTTP-Method-Override`, `X-HTTP-Method`, `X-Method-Override` ou `_method` na query (também nas formas que o PHP lê como `_method`: `.method`, espaço à esquerda, corte no NUL, escape inválido no nome): um `POST` com override para `GET` não passa por token somente leitura, nem um `GET` com override para `DELETE`.
+- O caminho depois de `/proxy/<alias>` é comparado na forma escapada que segue ao provedor, depois da checagem que já recusa `..`, `//`, `%2f`, `%2e` e `%5c`. A comparação é por segmento inteiro e exata: `/a/b` libera `/a/b` e `/a/b/c`, não `/a/bc`, `/A/b` nem `/a%2Db`.
+- Com `allowed_paths`, também dá `403` o que alguma pilha no provedor pode ler como outro caminho: `;` e `%3b` (servlet lê `..;` como `..`), `%25` (dupla decodificação), segmento que começa com `..`, e os cabeçalhos `X-Original-URL` e `X-Rewrite-URL`.
+- As restrições só entram em token `proxy`: com `v1`, `reveal` ou `write` a criação é recusada, porque esses escopos não as conferem.
+- Restrição gravada que o gateway não consegue ler, ou com item que a criação recusaria, invalida o token (`401`), em vez de virar token sem restrição. Na listagem ele aparece com `restriction_unreadable` (no `kh token list`, status `ilegível`).
+- O `kh token create` confere que o gateway devolveu a restrição pedida. Um gateway anterior a esta versão ignora os campos; nesse caso a CLI revoga o token e sai com erro, sem mostrar o token; se a revogação falhar, avisa que ele continua ativo e mostra o `kh token revoke <id>`.
+- Cada recusa fica na auditoria (`proxy`, `403`) com o id do token.
+
+**Limite honesto:** a resposta do provedor chega inteira a quem chamou. Um endpoint do provedor que ecoe o cabeçalho de autenticação (mensagem de erro, rota de depuração) entrega a chave. Enquanto vale, o token escopado sem `allowed_methods` e `allowed_paths` tem o poder da chave em qualquer caminho da `base_url` do alias; com eles, tem o poder da chave dentro dos verbos e prefixos liberados. Ele é limitado pelo `expires_at`, revogável e auditado. Somente leitura depende de o provedor respeitar a semântica do verbo: uma API que altera dados em `GET` continua alterando. A query e o corpo não são conferidos: um token com `POST` na lista não impede `PUT`, `PATCH` ou `DELETE` em provedor que aceite `_method` no corpo do formulário. Também não é conferido um `kh_st_` codificado num cabeçalho ou codificado mais de uma vez na query: um token posto assim segue ao provedor. O caminho e a query, mesmo de uma chamada recusada, ficam no log de requisições do gateway em `pb_data`. Um binário anterior a esta versão, apontado para o mesmo cofre, não conhece as restrições e trata o token como sem elas.
+
+## Gateway exposto fora da máquina
+
+O padrão é loopback. Para um agente em outra máquina (VM de nuvem, CI) usar o `/proxy` sem receber a chave, o gateway precisa atender por um host público, e aí as rotas administrativas não podem ir junto ([#105](https://github.com/in100tiva/KeyHybrid/issues/105)). Receita em [docs/USAGE.md](docs/USAGE.md#agentes-em-vm-remota).
+
+**`--remote-minimal`** (`KEYHYBRID_REMOTE_MINIMAL=1`) separa o pedido local do pedido de fora:
+
+- **Local** é o pedido com `Host` loopback, sem cabeçalho de encaminhamento (`Forwarded`, `Via`, `X-Forwarded-*`, `X-Real-IP`, `True-Client-IP`, `CF-Connecting-IP`) e que chega por Unix socket ou por TCP com par loopback. Qualquer outra coisa é de fora. Num pedido que chega direto ao gateway, o cliente só consegue se rebaixar para "de fora": o par vem do sistema, não dele.
+- **De fora** só alcança `/proxy/*`, `/v1/*`, `GET /api/keyhybrid/keys`, `/api/health` e `/api/keyhybrid/health`. Cadastro e edição de chaves, `/reveal`, tokens, auditoria e as demais rotas do gateway (`/api/keyhybrid/*`, `/api/ai/proxy/chat`) respondem `403` antes de qualquer conferência de token. A rota liberada precisa estar no caminho como chegou e no caminho normalizado: `/api/keyhybrid/tokens/..%2F..%2F..%2Fv1%2Fx`, que o roteador entregaria ao handler de tokens, responde `404` sem rodar handler. A mesma conferência passou a valer para o bloqueio do painel e das APIs nativas do PocketBase.
+- **De fora só entra token escopado.** `/proxy`, `/v1` e a listagem recusam o `.cli.token` e o `kh-<alias>` sozinho com `401`. Um `.cli.token` vazado não serve pelo host público.
+- A recusa por rota vai só para o log do gateway. As recusas `401` e `403` de `/proxy`, `/v1` e da listagem continuam na auditoria, mesmo sem token.
+
+**Modo estrito no `/proxy`.** Com `--require-scoped-tokens`, o `/proxy` passa a exigir `kh_st_` com escopo `proxy`, como o `/v1` já exigia. Antes, o `.cli.token` continuava valendo ali. A listagem, nesse modo, só deixa de responder sem token.
+
+**`--allowed-hosts` sozinho não fecha nada.** Ele só libera o `Host`. Sem `--remote-minimal`, cadastro, tokens, auditoria e `/reveal` atendem pelo host extra, protegidos só pelos tokens locais, e o gateway avisa no boot. O comportamento antigo foi mantido de propósito: em Docker com porta publicada todo pedido chega pela rede do container, e ligar a trava sozinha deixaria essas instalações sem administração.
+
+**O que não fecha**
+
+- **Encaminhador que esconde a origem.** Atrás de um proxy ou túnel na mesma máquina (ou ligado ao Unix socket), toda conexão chega de loopback e o `Host` é o cliente que escolhe. O que separa o pedido de fora é só o cabeçalho de encaminhamento que o proxy acrescenta. Um túnel TCP ou terminador de TLS que repassa bytes (`ssh -R`, stunnel, socat, nginx `stream`, HAProxy `mode tcp`) e um proxy HTTP que não acrescenta o cabeçalho deixam passar por local um pedido de fora com `Host: 127.0.0.1`: ele alcança as rotas administrativas (que ainda pedem o `.cli.token`), a listagem sem token e o `/v1` com `kh-<alias>` sem token. O gateway não tem como distinguir esse caso. Use um proxy HTTP que sempre acrescente `X-Real-IP` ou `X-Forwarded-For`, ou termine o TLS no próprio gateway, e confira de fora com o `Host` forjado (item 5 da [receita](docs/USAGE.md#agentes-em-vm-remota)).
+- **Volume na auditoria.** Quem alcança o host público, mesmo sem token, soma uma linha em `audit_events` a cada recusa de `/proxy`, `/v1` e da listagem. Não há poda. Limite a taxa no proxy ou no firewall, ou exija mTLS.
+- **Preflight.** O `OPTIONS` é respondido pelo CORS antes da trava (`204`, sem rodar handler); o pedido real que vem depois leva `403`.
+- **TLS é por sua conta.** Sem `--tls-cert`/`--tls-key` ou um proxy com TLS na frente, token e resposta trafegam em claro. `--tls-client-ca` (mTLS) fecha a porta para quem não tem o certificado de cliente.
+- **Quem está na máquina do gateway** continua com as rotas administrativas, como antes.
+- **O token escopado vazado** vale até expirar ou ser revogado, dentro do que ele libera: use `--aliases`, `--read-only`, `--paths`, `--rpm` e `--expires-at` curtos.
 
 ## Serviço de sistema (Linux)
 
@@ -200,7 +237,7 @@ Você será creditado no advisory e no `CHANGELOG.md`, se desejar.
 
 ## Práticas recomendadas para usuários
 
-- Mantenha o gateway escutando apenas em loopback (`127.0.0.1:8090`).
+- Mantenha o gateway escutando apenas em loopback (`127.0.0.1:8090`). Se um agente em outra máquina precisa dele, exponha com TLS, `--allowed-hosts` e `--remote-minimal`, e entregue só um token escopado com `--read-only`/`--paths` ([receita](docs/USAGE.md#agentes-em-vm-remota), [limites](#gateway-exposto-fora-da-máquina)).
 - Ao usar Docker, publique a porta como `-p 127.0.0.1:8090:8090`.
 - Nunca faça commit de `~/.keyhybrid`, `pb_data/` ou de arquivos `.env`.
 - **Chave mestra em repouso, por plataforma.** No Windows, `~/.keyhybrid/.master.key.wrapped` é selada por DPAPI e só abre para o mesmo usuário na mesma máquina. No Linux ela fica no chaveiro do sistema (Secret Service, ex. gnome-keyring), destravado no login, e o `.master.key.wrapped` guarda só um marcador sem nada secreto ([#40](https://github.com/in100tiva/KeyHybrid/issues/40)): copiar `~/.keyhybrid` sozinho já não abre o cofre. **Limite honesto:** com o chaveiro destravado, qualquer processo da sua sessão consegue ler o item; a proteção é contra cópia do disco ou da pasta, não contra malware do seu usuário. **Recuperação:** se o chaveiro for recriado ou o item for apagado, a chave mestra se perde e o cofre volta só pelo `.khvault`, então mantenha o backup em dia. Sem Secret Service (container, sem sessão D-Bus) a chave volta a ser um arquivo `0600` em claro e o gateway avisa em todo boot; nesse caso cifre o disco ou o volume. Instalações antigas migram sozinhas no primeiro boot com o chaveiro disponível: o arquivo em claro só é trocado pelo marcador depois de a chave ser gravada e lida de volta do chaveiro.

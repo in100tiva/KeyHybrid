@@ -2,7 +2,7 @@
   import { invoke } from "@tauri-apps/api/core";
   import { openUrl } from "@tauri-apps/plugin-opener";
   import { onMount, tick } from "svelte";
-  import { GUIA_VALIDADE, SERVICES, detectProvider } from "../lib/providers.ts";
+  import { GUIA_VALIDADE, SERVICES, authDoProvedor, authParaEnviar, detectProvider, erroDeAuth } from "../lib/providers.ts";
   import { importRows, khRunCommand, planImport } from "../lib/envImport.ts";
   import type { ImportRow } from "../lib/envImport.ts";
   import { backupReminder, canConfirmReplace, defaultBackupName, formatBackupDate, passphraseStrength, validatePassphrase } from "../lib/backup.ts";
@@ -23,6 +23,8 @@
     updated: string;
     kind?: string | null;
     base_url?: string | null;
+    // Cabeçalho em que o gateway injeta a chave de serviço (#105)
+    auth_header?: string | null;
     last_used_at?: string | null;
     last_status?: number | null;
     // Validade e escopo DA CHAVE NO PROVEDOR e o aviso pronto do gateway (#87)
@@ -56,7 +58,7 @@
   // Grupos do seletor de provedor (popover próprio; o select nativo sai branco no WebKitGTK)
   const PROVIDER_GROUPS = [
     { label: "IA", items: ["openrouter", "gemini", "anthropic", "groq"] },
-    { label: "Serviços", items: ["openai", "vercel", "supabase", "github", "outro"] },
+    { label: "Serviços", items: ["openai", "vercel", "supabase", "github", "plane", "outro"] },
   ];
 
   // Inputs para adicionar nova chave na barra inferior (/Key | nome | sk-...)
@@ -64,6 +66,9 @@
   let newSecret = $state("");
   let newProvider = $state("openrouter");
   let newBaseUrl = $state("");
+  // Cabeçalho e prefixo da chave de serviço (#105); os dois vazios = Authorization: Bearer
+  let newAuthHeader = $state("");
+  let newAuthPrefix = $state("");
   let providerMenuOpen = $state(false);
   let providerPickerEl: HTMLDivElement | undefined = $state();
   let providerMenuEl: HTMLDivElement | undefined = $state();
@@ -236,6 +241,12 @@
       return;
     }
 
+    const erroAuth = isServiceProvider ? erroDeAuth(newAuthHeader, newAuthPrefix) : "";
+    if (erroAuth) {
+      showNotice(erroAuth);
+      return;
+    }
+
     const kind = isServiceProvider ? "service" : "ai";
 
     isSaving = true;
@@ -249,6 +260,7 @@
         defaultModel: newModel,
         kind,
         baseUrl: isServiceProvider ? baseUrl : null,
+        ...authParaEnviar(newProvider, newAuthHeader, newAuthPrefix),
       });
 
       newAlias = "";
@@ -535,8 +547,10 @@
     if (!pending || isSaving) return;
     isSaving = true;
     importError = "";
-    const res = await importRows(pending, envText, (row, secretKey) =>
-      invoke("save_vault_key", {
+    const res = await importRows(pending, envText, (row, secretKey) => {
+      // O cabeçalho vem do cadastro do provedor: uma PLANE_API_KEY não pode virar Authorization: Bearer calada (#105)
+      const auth = authDoProvedor(row.provider);
+      return invoke("save_vault_key", {
         gatewayUrl,
         alias: row.alias,
         provider: row.provider,
@@ -544,8 +558,9 @@
         defaultModel: newModel,
         kind: row.kind,
         baseUrl: row.baseUrl,
-      })
-    );
+        ...authParaEnviar(row.provider, auth.cabecalho, auth.prefixo),
+      });
+    });
     imported = [...imported, ...res.done];
     pending = pending.slice(res.done.length);
     // Salvar chave de IA a torna a ativa: devolve a que estava ativa antes da importação
@@ -568,10 +583,13 @@
     e.dataTransfer.dropEffect = "none";
   }
 
-  // Trocar provedor da nova chave (serviço preenche a URL base predefinida)
+  // Trocar provedor da nova chave (serviço preenche a URL base e a autenticação predefinidas; sem predefinição, limpa)
   function selectProvider(p: string) {
     newProvider = p;
     newBaseUrl = SERVICES[p]?.baseUrl ?? "";
+    const auth = authDoProvedor(p);
+    newAuthHeader = auth.cabecalho;
+    newAuthPrefix = auth.prefixo;
   }
 
   function closeProviderMenu(returnFocus = false) {
@@ -1374,6 +1392,9 @@
             <span class="meta-text">
               {selectedKey ? `${selectedKey.masked_key}` : selagem.cofre}
             </span>
+            {#if selectedKey?.auth_header && selectedKey.auth_header.toLowerCase() !== "authorization"}
+              <span class="meta-text">cabeçalho {selectedKey.auth_header}</span>
+            {/if}
             {#if selectedKey && usageLabel(selectedKey)}
               <span class="meta-text {usageRefused(selectedKey) ? 'usage-refused' : ''}">
                 {usageLabel(selectedKey)}{usageRefused(selectedKey) ? " · o provedor recusou a chave" : ""}
@@ -1634,12 +1655,43 @@
 
         {#if isServiceProvider}
           <div class="dock-url-row">
-            <span class="dock-url-label">URL base</span>
+            <label class="dock-url-label" for="novo-base-url">URL base</label>
             <input
+              id="novo-base-url"
               type="text"
               class="input-secret"
               placeholder="https://api.exemplo.com"
               bind:value={newBaseUrl}
+              onkeydown={(e) => {
+                if (e.key === "Enter") handleSaveKey();
+              }}
+            />
+          </div>
+          <!-- Cabeçalho e prefixo da autenticação (#105): os dois vazios = Authorization: Bearer -->
+          <div class="dock-url-row">
+            <label class="dock-url-label" for="novo-auth-header">Cabeçalho</label>
+            <input
+              id="novo-auth-header"
+              type="text"
+              class="input-secret"
+              placeholder="Authorization"
+              maxlength="64"
+              autocomplete="off"
+              spellcheck="false"
+              bind:value={newAuthHeader}
+              onkeydown={(e) => {
+                if (e.key === "Enter") handleSaveKey();
+              }}
+            />
+            <label class="dock-url-label" for="novo-auth-prefix">Prefixo</label>
+            <input
+              id="novo-auth-prefix"
+              type="text"
+              class="input-secret"
+              placeholder={newAuthHeader.trim() ? "sem prefixo" : "Bearer "}
+              autocomplete="off"
+              spellcheck="false"
+              bind:value={newAuthPrefix}
               onkeydown={(e) => {
                 if (e.key === "Enter") handleSaveKey();
               }}
@@ -2824,12 +2876,19 @@
   }
 
   .dock-url-row {
-    padding: 8px 14px 10px 44px;
+    padding: 8px 14px 4px 44px;
     background: #121214;
     border-top: 1px solid rgba(255, 255, 255, 0.04);
     display: flex;
     align-items: center;
     gap: 8px;
+  }
+
+  /* a linha de cabeçalho/prefixo cola na da URL base: a janela tem altura fixa */
+  .dock-url-row + .dock-url-row {
+    border-top: none;
+    padding-top: 0;
+    padding-bottom: 10px;
   }
 
   .dock-url-label {
