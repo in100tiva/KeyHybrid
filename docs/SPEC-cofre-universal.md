@@ -126,8 +126,8 @@ kh run --env VERCEL_TOKEN=vercel --env SUPABASE_ACCESS_TOKEN=supabase -- vercel 
 - PIN para liberar chave de produção no `kh run`/proxy.
 - API que precisa de **dois** cabeçalhos com a chave (PostgREST do Supabase: `apikey` +
   `Authorization`). A Management API (`api.supabase.com`) funciona.
-- Interface para cabeçalho customizado: a API aceita `auth_header`/`auth_prefix`; a tela
-  usa o padrão `Authorization: Bearer`.
+- Gravar de novo um alias substitui `auth_header`/`auth_prefix`: a tela (campos **Cabeçalho**
+  e **Prefixo**, #105) e a API pedem os dois outra vez, senão voltam a `Authorization: Bearer`.
 - Windows: `kh run` funciona pelo binário (`keyhybrid-server.exe run …`); o atalho `kh` é só Linux.
 
 ## 9. Interface (`apps/desktop`)

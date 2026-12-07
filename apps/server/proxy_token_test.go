@@ -21,6 +21,8 @@ type provedorFalso struct {
 	chamadas int
 	headers  http.Header
 	query    string
+	metodo   string
+	caminho  string
 }
 
 func (p *provedorFalso) visto() (int, http.Header, string) {
@@ -44,6 +46,12 @@ func cadastrarServico(t *testing.T, mux http.Handler, cliTok, alias, baseURL, he
 // Cofre temporário, gateway de teste e o alias de serviço "anth" (x-api-key, sem prefixo) no provedor falso.
 func montarProxyComAlias(t *testing.T) (http.Handler, string, core.App, *httptest.Server, *provedorFalso) {
 	t.Helper()
+	return montarProxyComConfig(t, ServerConfig{})
+}
+
+// Com RemoteMinimal o chamarLocal é pedido de fora (o httptest usa 192.0.2.1) e leva 403: aí quem chama cadastra o alias com chamarDe.
+func montarProxyComConfig(t *testing.T, cfg ServerConfig) (http.Handler, string, core.App, *httptest.Server, *provedorFalso) {
+	t.Helper()
 	t.Setenv("KEYHYBRID_ALLOW_PRIVATE_UPSTREAMS", "1")
 	prov := &provedorFalso{}
 	up := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -51,6 +59,7 @@ func montarProxyComAlias(t *testing.T) (http.Handler, string, core.App, *httptes
 		prov.chamadas++
 		prov.headers = r.Header.Clone()
 		prov.query = r.URL.RawQuery
+		prov.metodo, prov.caminho = r.Method, r.URL.EscapedPath()
 		prov.mu.Unlock()
 		for k, vs := range r.Header {
 			fmt.Fprintf(w, "%s: %s\n", k, strings.Join(vs, ","))
@@ -65,8 +74,10 @@ func montarProxyComAlias(t *testing.T) (http.Handler, string, core.App, *httptes
 		proxyTransport.CloseIdleConnections()
 	})
 	app := abrirVaultEm(t, t.TempDir())
-	mux, cliTok, _ := fullTestServer(t, app, ServerConfig{}, newSecretBroker())
-	cadastrarServico(t, mux, cliTok, "anth", up.URL, "x-api-key", "")
+	mux, cliTok, _ := fullTestServer(t, app, cfg, newSecretBroker())
+	if !cfg.RemoteMinimal {
+		cadastrarServico(t, mux, cliTok, "anth", up.URL, "x-api-key", "")
+	}
 	return mux, cliTok, app, up, prov
 }
 
@@ -157,6 +168,9 @@ func TestProxyTokenRecusas(t *testing.T) {
 		{"override na query com ponto e vírgula final", "POST", "/proxy/anth/x?_method=TRACE;", "", map[string]string{"x-api-key": tok}, 405, "Método não permitido"},
 		{"override na query em outra caixa", "POST", "/proxy/anth/x?_METHOD=TRACE", "", map[string]string{"x-api-key": tok}, 405, "Método não permitido"},
 		{"override na query com token local", "POST", "/proxy/anth/x?a=b;_method=TRACE", "", map[string]string{"X-KeyHybrid-Token": cliTok}, 405, "Método não permitido"},
+		// o PHP corta o nome no NUL e copia o escape inválido como veio; o QueryUnescape recusaria o nome inteiro (#105)
+		{"override na query com NUL e escape inválido", "POST", "/proxy/anth/x?_method%00%zz=TRACE", "", map[string]string{"X-KeyHybrid-Token": cliTok}, 405, "Método não permitido"},
+		{"override na query com nome codificado e escape inválido", "POST", "/proxy/anth/x?%5Fmeth%6fd%00%z=%54RACE", "", map[string]string{"X-KeyHybrid-Token": cliTok}, 405, "Método não permitido"},
 	}
 	for _, c := range casos {
 		req := httptest.NewRequest(c.metodo, c.caminho, strings.NewReader(`{"model":"x"}`))

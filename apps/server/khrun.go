@@ -139,6 +139,12 @@ func runCmd(args []string) int {
 		}
 	}
 
+	// Sem token no ambiente o kh leria o arquivo do token de revelação e o mandaria no cabeçalho do token escopado
+	if envBool("KH_TOKEN_SCOPED") && strings.TrimSpace(os.Getenv("KH_TOKEN")) == "" && strings.TrimSpace(os.Getenv("KEYHYBRID_TOKEN")) == "" {
+		fmt.Fprintln(os.Stderr, "kh run: KH_TOKEN_SCOPED=1 vale para o token de KH_TOKEN ou KEYHYBRID_TOKEN, e nenhum dos dois está definido")
+		return 2
+	}
+
 	// Confere o gateway do --proxy antes de revelar qualquer segredo
 	var gwProxy, tokenLocal string
 	if len(proxyAliases) > 0 {
@@ -299,8 +305,8 @@ func gatewayDoProxy(namespace string, aliases []string) (gw, token string, code 
 		fmt.Fprintln(os.Stderr, "kh run: --proxy exige KH_GATEWAY http:// em loopback; o comando filho não fala unix:// nem mTLS")
 		return "", "", 2
 	}
-	if strings.HasPrefix(token, scopedTokenPrefix) {
-		fmt.Fprintln(os.Stderr, "kh run: --proxy emite o token do filho com o token local, e KH_TOKEN/KEYHYBRID_TOKEN tem um kh_st_. Com um kh_st_ de escopo proxy, defina você mesmo a URL (<gateway>/proxy/<alias>) e a variável da chave")
+	if tokenEscopado(token) {
+		fmt.Fprintln(os.Stderr, "kh run: --proxy emite o token do filho com o token local, e KH_TOKEN/KEYHYBRID_TOKEN tem um kh_st_ (ou KH_TOKEN_SCOPED=1). Com um kh_st_ de escopo proxy, defina você mesmo a URL (<gateway>/proxy/<alias>) e a variável da chave")
 		return "", "", 2
 	}
 	itens := listAliases(khClientForGateway(gw), gw, "")
@@ -348,6 +354,13 @@ func revogarTokenDoFilho(id string) {
 		}
 	}
 	fmt.Fprintf(os.Stderr, "kh run: o token do filho não foi revogado e vale por até 24 h; revogue com: kh token revoke %s\n", id)
+}
+
+// tokenEscopado diz em qual cabeçalho o kh run manda o token: kh_st_ vai em X-KeyHybrid-Token, o de revelação no cabeçalho próprio.
+// KH_TOKEN_SCOPED=1 força o primeiro quando KH_TOKEN/KEYHYBRID_TOKEN traz um marcador que o proxy HTTP do ambiente (VM
+// remota de agente) troca pelo kh_st_ só no transporte: o kh não vê o prefixo, o gateway vê (#105).
+func tokenEscopado(token string) bool {
+	return strings.HasPrefix(token, scopedTokenPrefix) || envBool("KH_TOKEN_SCOPED")
 }
 
 // KH_GATEWAY e o token local do proxy, usados pelo kh list e kh token
@@ -501,7 +514,7 @@ func revealSecretsNamespace(w io.Writer, gw, token, namespace string, aliases []
 		return nil, 2
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if strings.HasPrefix(token, scopedTokenPrefix) {
+	if tokenEscopado(token) {
 		req.Header.Set("X-KeyHybrid-Token", token)
 	} else {
 		req.Header.Set("X-KeyHybrid-Reveal-Token", token)
@@ -543,8 +556,18 @@ func revealSecretsNamespace(w io.Writer, gw, token, namespace string, aliases []
 		fmt.Fprintln(w, "  cadastre no app KeyHybrid (Provedor → grupo Serviços) ou corrija o nome no -e")
 		return nil, 1
 	case http.StatusUnauthorized:
+		if tokenEscopado(token) {
+			fmt.Fprintln(w, "kh run: token escopado recusado: inválido, revogado ou expirado. Confira com kh token list na máquina do gateway")
+			return nil, 1
+		}
 		fmt.Fprintln(w, "kh run: token recusado: o token local mudou (o gateway reiniciou?). Rode o comando de novo; se continuar: systemctl --user restart keyhybrid.service")
 		return nil, 1
+	case http.StatusForbidden:
+		if tokenEscopado(token) {
+			fmt.Fprintln(w, "kh run: o gateway recusou (403): o token não tem escopo reveal para este alias, ou o gateway roda com --remote-minimal e o /reveal só atende na máquina dele. De outra máquina, use o /proxy")
+			return nil, 1
+		}
+		fallthrough
 	default:
 		fmt.Fprintf(w, "kh run: gateway respondeu HTTP %d; veja o log: journalctl --user -u keyhybrid.service -n 50\n", resp.StatusCode)
 		return nil, 1

@@ -14,6 +14,7 @@ const ENV_NAMES = new Map<string, string>([
   ["GH_TOKEN", "github"],
   ["SUPABASE_ACCESS_TOKEN", "supabase"],
   ["VERCEL_TOKEN", "vercel"],
+  ["PLANE_API_KEY", "plane"],
 ]);
 
 const LINE = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/;

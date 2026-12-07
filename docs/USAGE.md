@@ -155,7 +155,7 @@ Usa o token local (`~/.keyhybrid/.cli.token`) e o mesmo `KH_GATEWAY` do `kh run`
 
 **Validade e escopo da chave no provedor.** `expira_em` (AAAA-MM-DD) e `escopo_provedor` (até 200 caracteres) descrevem a chave NO PROVEDOR, não o token do KeyHybrid. O KeyHybrid só avisa: não consulta o provedor e não recusa a chave vencida. Não confunda com `scopes`/`expires_at` dos `kh_st_`, que o gateway aplica. O `aviso` aparece quando a chave vence em até 7 dias, já venceu ou está sem uso há 30 dias ou mais, no fuso local do gateway. A edição vai por `POST /api/keyhybrid/keys/<id>/meta` com `{"expira_em":…,"escopo_provedor":…}`, com o token local (ou `kh_st_` com `write`). O corpo substitui os dois campos: campo ausente ou vazio limpa, então mande sempre os dois. O escopo não pode conter a própria chave quando ela tem 16 caracteres ou mais; chave mais curta não é comparada, para a recusa não servir de teste de palpite. A rota aceita até 6 edições por minuto por chave; acima disso responde 429. Girar a chave pelo cadastro não zera a validade: atualize-a. O `kh list` não mostra o escopo. Limite: quem tem o token local (ou um `kh_st_` com `write`) também edita e pode apagar o aviso. Ficam na auditoria como `keys.meta` as edições e as recusas de token, permissão, validação e limite; JSON inválido e chave inexistente não ficam.
 
-No app desktop, o botão **validade** na linha da chave abre a edição dos dois campos sem ativar a chave e mostra onde ver a validade e o escopo no painel de cada provedor conhecido (OpenRouter, Anthropic, OpenAI, Gemini, Groq, Vercel, Supabase e GitHub), com o link da doc oficial. O `aviso` aparece como ⚠ na linha da chave e no rodapé. Gateway anterior a esta rota responde 404, e o app mostra o erro.
+No app desktop, o botão **validade** na linha da chave abre a edição dos dois campos sem ativar a chave e mostra onde ver a validade e o escopo no painel de cada provedor conhecido (OpenRouter, Anthropic, OpenAI, Gemini, Groq, Vercel, Supabase, GitHub e Plane), com o link da doc oficial. O `aviso` aparece como ⚠ na linha da chave e no rodapé. Gateway anterior a esta rota responde 404, e o app mostra o erro.
 
 ### `kh run --proxy`
 
@@ -167,7 +167,7 @@ kh run --proxy OPENAI_BASE_URL=openai/v1 -e OPENAI_API_KEY=openai -- python app.
 
 **Ordem de preferência para agentes:**
 
-1. `/proxy/<alias>` chamado direto, com o token local: o segredo não entra em processo nenhum.
+1. `/proxy/<alias>` chamado direto, com o token local (com `--require-scoped-tokens`, com um `kh_st_` de escopo `proxy`): o segredo não entra em processo nenhum.
 2. `/v1` com `kh-<alias>`, para chave de IA no dialeto da OpenAI.
 3. `kh run --proxy`, para CLI que aceita trocar a URL base (tabela abaixo).
 4. `kh run` sem `--proxy`, só para CLI que não aceita: o segredo entra no ambiente do filho.
@@ -187,7 +187,7 @@ Sem `--proxy`, o `kh run` avisa no stderr quando entrega ao comando o segredo de
 
 Com o alias em `x-api-key` ou `x-goog-api-key`, o gateway aceita o `kh_st_` tanto em `Authorization: Bearer` quanto nesse cabeçalho, apaga o `kh_st_` e manda a chave real no cabeçalho do alias. A Gemini CLI só aceita `http://` em `localhost`, `127.0.0.1` ou `[::1]`, e o gateway padrão atende.
 
-**Cadastro de alias com `x-api-key` ou `x-goog-api-key`.** O app ainda não mostra o campo de cabeçalho, então o cadastro é pela API. O segredo é lido sem eco e segue pelo stdin do `curl`, fora da linha de comando e do histórico (bash):
+**Cadastro de alias com `x-api-key` ou `x-goog-api-key`.** No app, escolha um item do grupo **Serviços** e preencha **Cabeçalho** (ex.: `x-api-key`) e, se a API pedir, **Prefixo**; os dois vazios significam `Authorization: Bearer` ([#105](https://github.com/in100tiva/KeyHybrid/issues/105)). Sem o app, o cadastro é pela API. O segredo é lido sem eco e segue pelo stdin do `curl`, fora da linha de comando e do histórico (bash):
 
 ```bash
 read -rs -p 'Chave: ' K; echo
@@ -202,6 +202,93 @@ O `printf` é builtin do bash, então nem o segredo nem o token local aparecem n
 **Já tem um `kh_st_`?** Se o agente recebeu um `kh_st_` com escopo `proxy` em `KH_TOKEN`, o `kh run --proxy` recusa com saída 2, porque ele emite o token do filho com o token local. Nesse caso, defina você mesmo a URL e a chave: `p="${NO_PROXY:-$no_proxy}" q="${no_proxy:-$NO_PROXY}"; NO_PROXY="${p:+$p,}127.0.0.1,localhost,::1" no_proxy="${q:+$q,}127.0.0.1,localhost,::1" OPENAI_BASE_URL=http://127.0.0.1:8090/proxy/openai/v1 OPENAI_API_KEY="$KH_TOKEN" python app.py`. O `NO_PROXY` (e o `--noproxy '*'` do cadastro) impede que um `http_proxy` da shell receba em claro o token e o corpo da chamada. O comando acrescenta o loopback ao valor que a shell já tinha e, se só uma das duas variáveis existe, copia o valor dela para a outra, como o `kh run --proxy` faz no filho. Se o valor já é `*`, não mexa: o `*` só vale sozinho. O gateway aceita o `kh_st_` em `Authorization: Bearer`, em `X-KeyHybrid-Token` e no cabeçalho de autenticação do alias ([SECURITY.md](../SECURITY.md#token-escopado-no-proxy)).
 
 **Teto:** cada chamada ao `/proxy` dura no máximo 5 minutos, igual ao `/v1`, e uma resposta em streaming mais longa é cortada. Um comando filho que passe de 24 h recebe `401` (token expirado).
+
+## Agentes em VM remota
+
+Para um agente que roda fora da sua máquina (VM de nuvem, Antigravity, CI) usar uma API sem receber a chave dela ([#105](https://github.com/in100tiva/KeyHybrid/issues/105)). O gateway fica numa máquina sua. O agente recebe só a URL do `/proxy` e um token escopado, que você limita a um alias, a verbos e a prefixos de rota, e revoga quando quiser. A chave real nunca vai para a VM. O exemplo usa o [Plane](https://developers.plane.so/api-reference/introduction), que autentica com `X-API-Key`.
+
+**1. Cadastre a chave como serviço.** No app, escolha **plane** no grupo **Serviços**: a URL base (`https://api.plane.so`) e o campo **Cabeçalho** (`X-API-Key`, com **Prefixo** vazio) já vêm preenchidos. Para outra API, escolha um serviço e preencha **Cabeçalho** e **Prefixo** à mão; os dois vazios significam `Authorization: Bearer`. Plane self-hosted: troque a URL base.
+
+**2. Suba o gateway com a superfície remota mínima.** Escolha uma das duas formas:
+
+```bash
+# (a) Proxy reverso HTTP na mesma máquina, com o gateway só em loopback
+keyhybrid-server serve --http=127.0.0.1:8090 --allowed-hosts=kh.exemplo.com --remote-minimal
+
+# (b) TLS no próprio gateway (Linux/macOS). O Unix socket é por onde você administra: nesta forma nada atende em 127.0.0.1:8090.
+#     Acrescente --tls-client-ca=/caminho/ca.pem para exigir certificado de cliente (mTLS)
+keyhybrid-server serve --http=0.0.0.0:8443 --tls-cert=/caminho/cert.pem --tls-key=/caminho/chave.pem \
+  --unix-socket="$HOME/.keyhybrid/gateway.sock" --allowed-hosts=kh.exemplo.com --remote-minimal
+```
+
+As mesmas opções existem como variáveis: `KEYHYBRID_ALLOWED_HOSTS`, `KEYHYBRID_REMOTE_MINIMAL=1`, `KEYHYBRID_UNIX_SOCKET`, `KEYHYBRID_TLS_CERT`, `KEYHYBRID_TLS_KEY`, `KEYHYBRID_TLS_CLIENT_CA`. Na forma (b), os exemplos abaixo valem com a porta: `https://kh.exemplo.com:8443`.
+
+Com `--remote-minimal`, um pedido que não nasce na máquina do gateway:
+
+- só alcança `/proxy/*`, `/v1/*`, `GET /api/keyhybrid/keys` (listagem sem segredo), `/api/health` e `/api/keyhybrid/health`; cadastro, `/reveal`, tokens, auditoria e as demais rotas do gateway (`/api/keyhybrid/*`, `/api/ai/proxy/chat`) respondem `403`, com qualquer token;
+- em `/proxy`, `/v1` e na listagem só entra com token escopado `kh_st_…`: o `.cli.token` e o `kh-<alias>` sozinho são recusados com `401`. O health responde sem token, como já fazia.
+
+"Nasce na máquina" quer dizer `Host` de loopback, nenhum cabeçalho de encaminhamento (`Forwarded`, `Via`, `X-Forwarded-*`, `X-Real-IP`, `True-Client-IP`, `CF-Connecting-IP`) e conexão por Unix socket ou por TCP vindo de loopback. Na dúvida, o pedido é tratado como de fora. Na forma (a), `http://127.0.0.1:8090` e o app continuam como antes. Em Docker com porta publicada, todo pedido chega pela rede do container e conta como de fora: administre com `docker exec`.
+
+`--allowed-hosts` sem `--remote-minimal` continua funcionando como antes (o gateway avisa no boot): as rotas administrativas atendem pelo host extra, protegidas só pelo `.cli.token`. `--require-scoped-tokens` é outra coisa: exige `kh_st_` em `/v1` e `/proxy` também para quem está na máquina, e fecha a listagem sem token (com o `.cli.token` ela segue respondendo).
+
+**O que pode ficar na frente do gateway na forma (a).** Só um proxy HTTP que **sempre acrescenta um cabeçalho de encaminhamento** (`X-Real-IP`, `X-Forwarded-For`) a cada pedido. Quem está de fora escolhe o `Host` que quiser; atrás de um proxy na mesma máquina toda conexão chega de loopback, e o que separa o pedido de fora é esse cabeçalho. Por isso **não servem** com `--remote-minimal`: túnel TCP ou terminador de TLS que só repassa bytes (`ssh -R`, stunnel, socat, nginx `stream`, HAProxy `mode tcp`) e proxy HTTP que não acrescenta o cabeçalho. Com eles, um pedido de fora com `Host: 127.0.0.1` passa por local. Nesses casos use a forma (b). No nginx:
+
+```nginx
+location / {
+    proxy_pass       http://127.0.0.1:8090;
+    proxy_set_header Host      $host;
+    proxy_set_header X-Real-IP $remote_addr;
+}
+```
+
+O `X-Real-IP` é o que fecha; o `Host $host` mantém o nome público, que o padrão do nginx trocaria pelo endereço do gateway.
+
+**3. Crie o token do agente**, na máquina do gateway (na forma (b), com `KH_GATEWAY="unix://$HOME/.keyhybrid/gateway.sock"` na frente deste comando e do `kh token revoke`):
+
+```bash
+kh token create --name agente-vm --scopes proxy --aliases plane \
+  --read-only --paths /api/v1/workspaces/minha-equipe --rpm 60 --expires-at 2027-01-31T00:00:00Z
+```
+
+- `--read-only` equivale a `--methods GET,HEAD`; `--methods` aceita `GET`, `HEAD`, `POST`, `PUT`, `PATCH` e `DELETE`. Verbo fora da lista dá `403`, inclusive quando pedido por `X-HTTP-Method-Override`, `X-HTTP-Method`, `X-Method-Override` ou `_method` na query. O `OPTIONS` o gateway responde sozinho (`204`) e nunca segue ao provedor.
+- `--paths` limita o caminho depois de `/proxy/<alias>` a esses prefixos, por segmento inteiro: `/api/v1/workspaces/minha-equipe` libera `…/minha-equipe` e `…/minha-equipe/projects`, e não `…/minha-equipe-2`. Dá `403` o caminho fora da lista, com `;`, `%3b` ou `%25`, com segmento que começa por `..`, e o pedido com `X-Original-URL` ou `X-Rewrite-URL`.
+- Sem `--methods`, `--read-only` e `--paths`, o token não tem essa restrição. As três só valem em token com escopo `proxy` (sozinho ou com `list`).
+- O token aparece uma única vez. `kh token list` mostra as colunas `VERBOS` e `ROTAS` (`*` = sem restrição). Na API: `allowed_methods` e `allowed_paths` no `POST /api/keyhybrid/tokens`.
+- Se o gateway em execução for anterior a esta versão, ele ignora as restrições; o `kh token create` percebe, revoga o token e sai com erro (se a revogação falhar, ele avisa e mostra o `kh token revoke <id>`).
+
+**4. Entregue ao agente só a URL e o token.** O gateway aceita o `kh_st_` em `X-KeyHybrid-Token`, em `Authorization: Bearer` e no cabeçalho do alias, então um cliente do Plane funciona trocando a URL base e usando o token no lugar da chave:
+
+```bash
+curl -H "X-API-Key: $KH_TOKEN" https://kh.exemplo.com/proxy/plane/api/v1/workspaces/minha-equipe/projects/
+```
+
+**5. Confira de fora**, da VM, antes de confiar na configuração:
+
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' -H "X-KeyHybrid-Token: $KH_TOKEN" https://kh.exemplo.com/api/keyhybrid/tokens   # 403
+curl -s -o /dev/null -w '%{http_code}\n' -H 'Host: 127.0.0.1:8090' -H "X-KeyHybrid-Token: $KH_TOKEN" \
+  https://kh.exemplo.com/api/keyhybrid/tokens                                                                          # 403
+curl -s -o /dev/null -w '%{http_code}\n' -X DELETE -H "X-API-Key: $KH_TOKEN" \
+  https://kh.exemplo.com/proxy/plane/api/v1/workspaces/minha-equipe/projects/x/                                        # 403
+```
+
+O segundo comando finge ser local com o `Host`. Se ele ou o primeiro responder `401` ou `200`, o que está na frente do gateway esconde a origem do pedido e a trava não vale: troque por um proxy que acrescente o cabeçalho, ou use a forma (b). Uma recusa do próprio proxy para o `Host` forjado (`400`, `404`, `421`) também serve. Cada recusa de verbo ou de rota fica na auditoria, com o id do token.
+
+**6. Revogue quando terminar:** `kh token revoke <id>`, na máquina do gateway. Vale na chamada seguinte.
+
+**`kh` dentro da VM.** `KH_GATEWAY=https://kh.exemplo.com` exige `KEYHYBRID_TLS_CA` (ou `KEYHYBRID_TLS_CERT`/`KEYHYBRID_TLS_KEY` para mTLS, ou `KEYHYBRID_ALLOW_HTTPS=1` para a CA do sistema). `kh list` funciona com um `kh_st_` de escopo `list` em `KH_TOKEN`. Algumas VMs trocam o token do ambiente por um marcador e o proxy de saída põe o valor real na rede; aí o `kh run` não vê o prefixo `kh_st_` e mandaria o marcador no cabeçalho do token de revelação. `KH_TOKEN_SCOPED=1` força o cabeçalho `X-KeyHybrid-Token`. Só vale com `KH_TOKEN` ou `KEYHYBRID_TOKEN` definidos.
+
+**Limites:**
+
+- Dentro dos verbos e prefixos liberados, o token tem o poder da chave. `GET` só protege contra escrita em API que respeita a semântica do verbo; o corpo e a query não são conferidos, então um token com `POST` não impede `PUT`/`DELETE` em provedor que aceite `_method` no corpo do formulário.
+- A resposta do provedor chega inteira ao agente. Um endpoint que ecoe o cabeçalho de autenticação entrega a chave: restrinja os prefixos.
+- `kh run` em VM remota entrega o segredo ao processo da VM e, com `--remote-minimal`, o `/reveal` nem atende de fora. Use o `/proxy`.
+- Cada pedido recusado com `401` ou `403` em `/proxy`, `/v1` e na listagem grava uma linha na auditoria, mesmo sem token. Quem alcança o host público faz o banco crescer: limite a taxa no proxy ou no firewall, ou exija mTLS (`--tls-client-ca`).
+- A trava depende de o gateway enxergar a origem do pedido: veja o item 2 e confira com o item 5.
+- Quem controla a máquina do gateway, ou o proxy reverso dela, controla tudo.
+
+Modelo de ameaça: [SECURITY.md](../SECURITY.md#gateway-exposto-fora-da-máquina).
 
 ## Importar um `.env`
 
@@ -423,7 +510,7 @@ Pré-requisitos: os de [SECURITY.md](../SECURITY.md#serviço-de-sistema-linux). 
 - Um processo malicioso rodando com o seu usuário ainda pode ler a chave (no Linux, do chaveiro destravado da sessão).
 - Não há PIN para liberar chave de produção.
 - APIs que exigem dois cabeçalhos com a chave (ex.: PostgREST do Supabase, `apikey` + `Authorization`) não funcionam; a Management API do Supabase funciona.
-- A interface usa apenas `Authorization: Bearer`; cabeçalho customizado só pela API.
+- Gravar de novo um alias que já existe (para girar o segredo) substitui a chave inteira: informe outra vez o **Cabeçalho** e o **Prefixo**, senão ela volta para `Authorization: Bearer`.
 - No Windows, `kh run` funciona via binário (`keyhybrid-server.exe run …`); o atalho `kh` é só Linux.
 - O cofre protege a chave em repouso e no uso por ferramentas externas — ele não isola o seu próprio usuário do sistema.
 - Na migração do modo de usuário para o serviço de sistema, os tokens escopados (`kh token`), a auditoria e o último uso não são levados: recrie os tokens depois da migração.

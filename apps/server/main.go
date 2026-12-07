@@ -1262,14 +1262,7 @@ func main() {
 
 	log.Printf("[KeyHybrid] keyhybrid-server %s", version)
 
-	cfg := ServerConfig{
-		UnixSocket:          strings.TrimSpace(os.Getenv("KEYHYBRID_UNIX_SOCKET")),
-		AllowedHosts:        parseAllowedHostsCSV(os.Getenv("KEYHYBRID_ALLOWED_HOSTS")),
-		RequireScopedTokens: envBool("KEYHYBRID_REQUIRE_SCOPED_TOKENS"),
-		TLSCert:             strings.TrimSpace(os.Getenv("KEYHYBRID_TLS_CERT")),
-		TLSKey:              strings.TrimSpace(os.Getenv("KEYHYBRID_TLS_KEY")),
-		TLSClientCA:         strings.TrimSpace(os.Getenv("KEYHYBRID_TLS_CLIENT_CA")),
-	}
+	cfg := configDoAmbiente()
 	var allowedHostsCSV string
 
 	// NewWithConfig já lê o --dir: a chave sai depois, com o dataDir real, e uma chave ilegível para o boot
@@ -1277,6 +1270,7 @@ func main() {
 	app.RootCmd.PersistentFlags().StringVar(&cfg.UnixSocket, "unix-socket", cfg.UnixSocket, "Caminho de Unix Domain Socket para escutar (0660)")
 	app.RootCmd.PersistentFlags().StringVar(&allowedHostsCSV, "allowed-hosts", strings.Join(cfg.AllowedHosts, ","), "Hosts extras permitidos no header Host (CSV)")
 	app.RootCmd.PersistentFlags().BoolVar(&cfg.RequireScopedTokens, "require-scoped-tokens", cfg.RequireScopedTokens, "Ativa modo estrito multi-app exigindo tokens escopados kh_st_*")
+	app.RootCmd.PersistentFlags().BoolVar(&cfg.RemoteMinimal, "remote-minimal", cfg.RemoteMinimal, "Pedido de fora (Host não loopback, cabeçalho de encaminhamento ou par TCP fora de loopback) só alcança /proxy, /v1, a listagem e o health; os três primeiros só com kh_st_*")
 	app.RootCmd.PersistentFlags().StringVar(&cfg.TLSCert, "tls-cert", cfg.TLSCert, "Caminho do certificado TLS do servidor (PEM)")
 	app.RootCmd.PersistentFlags().StringVar(&cfg.TLSKey, "tls-key", cfg.TLSKey, "Caminho da chave privada TLS do servidor (PEM)")
 	app.RootCmd.PersistentFlags().StringVar(&cfg.TLSClientCA, "tls-client-ca", cfg.TLSClientCA, "Caminho da CA para autenticar clientes mTLS (PEM)")
@@ -1301,6 +1295,9 @@ func main() {
 	app.OnServe().BindFunc(func(e *core.ServeEvent) error {
 		if app.RootCmd.PersistentFlags().Changed("allowed-hosts") || allowedHostsCSV != "" {
 			cfg.AllowedHosts = parseAllowedHostsCSV(allowedHostsCSV)
+		}
+		if aviso := avisoDeExposicao(cfg); aviso != "" {
+			log.Println("[KeyHybrid] AVISO:", aviso)
 		}
 		if e.Server != nil {
 			e.Server.ReadHeaderTimeout = 5 * time.Second
@@ -1356,41 +1353,7 @@ func main() {
 			return originAllowedWithConfig(origin, "127.0.0.1:8090", cfg), nil
 		}
 
-		// Guarda de entrada: Host permitido (Unix socket, loopback ou --allowed-hosts) e Origin seguro
-		bindGatewaySecurityMiddleware(e.Router, cfg)
-
-		// Health Check
-		e.Router.GET("/api/keyhybrid/health", func(evt *core.RequestEvent) error {
-			return evt.JSON(http.StatusOK, map[string]any{
-				"status":                "healthy",
-				"app":                   "KeyHybrid Gateway",
-				"require_scoped_tokens": cfg.RequireScopedTokens,
-				"timestamp":             time.Now().Format(time.RFC3339),
-			})
-		})
-
-		registrarRotasDeChavesWithConfig(e.Router, app, cliToken, cfg, broker)
-		bindTokenRoutes(
-			app,
-			cliToken,
-			revealToken,
-			func(p string, h func(*core.RequestEvent) error) { e.Router.GET(p, h) },
-			func(p string, h func(*core.RequestEvent) error) { e.Router.POST(p, h) },
-			func(p string, h func(*core.RequestEvent) error) { e.Router.DELETE(p, h) },
-		)
-		bindAuditRoutes(app, cliToken, revealToken, func(p string, h func(*core.RequestEvent) error) { e.Router.GET(p, h) })
-		e.Router.GET("/api/keyhybrid/events", eventsHandler(app, cliToken, cfg, broker))
-
-		// Proxy de chave de serviço: o cliente chama /proxy/<alias>/... e a chave entra só no cabeçalho
-		e.Router.Any("/proxy/{alias}/{path...}", proxyServiceHandler(app, cliToken))
-
-		// Segredos em claro só para o kh run / scoped tokens com escopo reveal; o modo aprovação ainda não liga fora dos testes
-		aprov := novasAprovacoes()
-		bindAprovacaoRoutes(app, revealToken, aprov,
-			func(p string, h func(*core.RequestEvent) error) { e.Router.GET(p, h) },
-			func(p string, h func(*core.RequestEvent) error) { e.Router.POST(p, h) },
-		)
-		e.Router.POST("/api/keyhybrid/reveal", revealHandlerWithConfig(app, cliToken, revealToken, cfg, aprov))
+		registrarRotasDoGateway(e.Router, app, cliToken, revealToken, cfg, broker)
 
 		proxyChatHandler := proxyChatWithConfig(app, cliToken, cfg)
 
@@ -1684,11 +1647,80 @@ func main() {
 	}
 }
 
+// configDoAmbiente lê as opções do gateway das variáveis KEYHYBRID_*; as flags do serve entram por cima.
+func configDoAmbiente() ServerConfig {
+	return ServerConfig{
+		UnixSocket:          strings.TrimSpace(os.Getenv("KEYHYBRID_UNIX_SOCKET")),
+		AllowedHosts:        parseAllowedHostsCSV(os.Getenv("KEYHYBRID_ALLOWED_HOSTS")),
+		RequireScopedTokens: envBool("KEYHYBRID_REQUIRE_SCOPED_TOKENS"),
+		RemoteMinimal:       envBool("KEYHYBRID_REMOTE_MINIMAL"),
+		TLSCert:             strings.TrimSpace(os.Getenv("KEYHYBRID_TLS_CERT")),
+		TLSKey:              strings.TrimSpace(os.Getenv("KEYHYBRID_TLS_KEY")),
+		TLSClientCA:         strings.TrimSpace(os.Getenv("KEYHYBRID_TLS_CLIENT_CA")),
+	}
+}
+
+// registrarRotasDoGateway liga a guarda de entrada e as rotas que dependem do cfg. O servidor de teste (fullTestServer)
+// chama a mesma função: uma rota registrada sem o cfg, como o /proxy antes do #105, quebra os testes do modo estrito.
+func registrarRotasDoGateway(r *router.Router[*core.RequestEvent], app core.App, cliToken, revealToken string, cfg ServerConfig, broker *secretBroker) {
+	// Guarda de entrada: Host permitido (Unix socket, loopback ou --allowed-hosts) e Origin seguro
+	bindGatewaySecurityMiddleware(r, cfg)
+
+	// Health Check
+	r.GET("/api/keyhybrid/health", func(evt *core.RequestEvent) error {
+		return evt.JSON(http.StatusOK, map[string]any{
+			"status":                "healthy",
+			"app":                   "KeyHybrid Gateway",
+			"require_scoped_tokens": cfg.RequireScopedTokens,
+			"timestamp":             time.Now().Format(time.RFC3339),
+		})
+	})
+
+	registrarRotasDeChavesWithConfig(r, app, cliToken, cfg, broker)
+	bindTokenRoutes(
+		app,
+		cliToken,
+		revealToken,
+		func(p string, h func(*core.RequestEvent) error) { r.GET(p, h) },
+		func(p string, h func(*core.RequestEvent) error) { r.POST(p, h) },
+		func(p string, h func(*core.RequestEvent) error) { r.DELETE(p, h) },
+	)
+	bindAuditRoutes(app, cliToken, revealToken, func(p string, h func(*core.RequestEvent) error) { r.GET(p, h) })
+	r.GET("/api/keyhybrid/events", eventsHandler(app, cliToken, cfg, broker))
+
+	// Proxy de chave de serviço: o cliente chama /proxy/<alias>/... e a chave entra só no cabeçalho
+	r.Any("/proxy/{alias}/{path...}", proxyServiceHandlerWithConfig(app, cliToken, cfg))
+
+	// Segredos em claro só para o kh run / scoped tokens com escopo reveal; o modo aprovação ainda não liga fora dos testes
+	aprov := novasAprovacoes()
+	bindAprovacaoRoutes(app, revealToken, aprov,
+		func(p string, h func(*core.RequestEvent) error) { r.GET(p, h) },
+		func(p string, h func(*core.RequestEvent) error) { r.POST(p, h) },
+	)
+	r.POST("/api/keyhybrid/reveal", revealHandlerWithConfig(app, cliToken, revealToken, cfg, aprov))
+}
+
+// avisoDeExposicao: --allowed-hosts sem --remote-minimal deixa cadastro, tokens, auditoria e /reveal alcançáveis pelo host extra.
+func avisoDeExposicao(cfg ServerConfig) string {
+	if len(cfg.AllowedHosts) == 0 || cfg.RemoteMinimal {
+		return ""
+	}
+	return "--allowed-hosts sem --remote-minimal: as rotas de cadastro, tokens, auditoria e /reveal atendem também pelos hosts extras (" +
+		strings.Join(cfg.AllowedHosts, ", ") + "). Se o gateway fica exposto fora da máquina, ligue --remote-minimal (docs/USAGE.md, seção Agentes em VM remota)"
+}
+
 func bindGatewaySecurityMiddleware(r *router.Router[*core.RequestEvent], cfg ServerConfig) {
 	r.BindFunc(func(evt *core.RequestEvent) error {
 		if !requestHostAllowed(evt.Request, cfg) {
 			evt.Response.Header().Del("Access-Control-Allow-Origin")
 			return evt.ForbiddenError("Host não permitido", nil)
+		}
+		// O preflight OPTIONS não passa aqui: no servidor real o CORS do PocketBase responde 204 antes, sem rodar handler
+		if cfg.RemoteMinimal && !pedidoLocal(evt.Request) && !rotaRemotaPermitida(evt.Request.Method, evt.Request.URL.Path) {
+			evt.Response.Header().Del("Access-Control-Allow-Origin")
+			// só no log: esta recusa não precisa de token e não deve somar linha em audit_events (o 401 de /proxy, /v1 e da listagem soma)
+			log.Printf("[KeyHybrid] remote-minimal: %s %q barrado (pedido de fora)\n", evt.Request.Method, evt.Request.URL.Path)
+			return evt.ForbiddenError("Rota só atende a pedido local: Host de loopback, sem cabeçalho de encaminhamento, por Unix socket ou TCP de loopback", nil)
 		}
 		origin := evt.Request.Header.Get("Origin")
 		if origin != "" && !originAllowedWithConfig(origin, evt.Request.Host, cfg) {
@@ -1755,28 +1787,54 @@ func pickRecordByAlias(recs []*core.Record, alias string) *core.Record {
 	return nil
 }
 
+// decodificarTolerante decodifica '+' e os %XX válidos e mantém o resto como veio, como o PHP faz. O url.QueryUnescape
+// recusa o texto inteiro por um escape inválido, e "_method%00%zz" passaria sem ser lido como _method.
+func decodificarTolerante(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		switch {
+		case s[i] == '+':
+			b.WriteByte(' ')
+		case s[i] == '%' && i+2 < len(s):
+			if c, err := hex.DecodeString(s[i+1 : i+3]); err == nil {
+				b.WriteByte(c[0])
+				i += 2
+				continue
+			}
+			b.WriteByte('%')
+		default:
+			b.WriteByte(s[i])
+		}
+	}
+	return b.String()
+}
+
 func proxyServiceHandler(app core.App, cliToken string) func(*core.RequestEvent) error {
+	return proxyServiceHandlerWithConfig(app, cliToken, ServerConfig{})
+}
+
+func proxyServiceHandlerWithConfig(app core.App, cliToken string, cfg ServerConfig) func(*core.RequestEvent) error {
 	return func(evt *core.RequestEvent) error {
 		alias := evt.Request.PathValue("alias")
 		// A resposta do TRACE reflete os campos recebidos (RFC 9110 §9.3.8): ecoaria a chave injetada
 		// TRACK é o eco do IIS; o net/http não normaliza a caixa do método e há servidor que aceita "trace"
 		// O override segue ao provedor, e um provedor que o honre faria TRACE.
 		metodos := []string{evt.Request.Method}
+		trocaDeRota := false // X-Original-URL e X-Rewrite-URL: há pilha no provedor que roteia por eles no lugar do caminho
 		for k, vs := range evt.Request.Header {
-			if n := strings.ReplaceAll(strings.ToLower(k), "_", "-"); n == "x-http-method-override" || n == "x-http-method" || n == "x-method-override" {
+			n := strings.ReplaceAll(strings.ToLower(k), "_", "-")
+			if n == "x-http-method-override" || n == "x-http-method" || n == "x-method-override" {
 				metodos = append(metodos, vs...)
 			}
+			trocaDeRota = trocaDeRota || n == "x-original-url" || n == "x-rewrite-url"
 		}
 		// o provedor recebe a query crua; Query() descarta pares com ';' e diferencia caixa
 		for _, par := range strings.FieldsFunc(evt.Request.URL.RawQuery, func(c rune) bool { return c == '&' || c == ';' }) {
 			k, v, _ := strings.Cut(par, "=")
-			if dk, err := url.QueryUnescape(k); err == nil {
-				k = dk
-			}
-			if dv, err := url.QueryUnescape(v); err == nil {
-				v = dv
-			}
-			if strings.EqualFold(k, "_method") {
+			k, v = decodificarTolerante(k), decodificarTolerante(v)
+			// O PHP lê " _method", ".method" e "_method\x00x" como _method: tira espaço à esquerda, troca '.' e ' ' por '_' e corta no NUL
+			k, _, _ = strings.Cut(strings.TrimLeft(k, " "), "\x00")
+			if strings.EqualFold(strings.NewReplacer(".", "_", " ", "_").Replace(k), "_method") {
 				metodos = append(metodos, v)
 			}
 		}
@@ -1788,7 +1846,9 @@ func proxyServiceHandler(app core.App, cliToken string) func(*core.RequestEvent)
 				}
 			}
 		}
-		actor, scopedTok, st, errMsg := authorizeRequest(app, evt.Request, cliToken, "", true, "proxy")
+		// Modo estrito, ou pedido de fora no --remote-minimal: o .cli.token não vale no /proxy (#105)
+		estrito := soEscopado(cfg, evt.Request)
+		actor, scopedTok, st, errMsg := authorizeRequest(app, evt.Request, cliToken, "", !estrito, "proxy")
 		if st == http.StatusUnauthorized && extractRequestToken(evt.Request) == "" {
 			actor, scopedTok, st, errMsg = tokenNoCabecalhoDoAlias(app, evt.Request, alias)
 		}
@@ -1800,11 +1860,26 @@ func proxyServiceHandler(app core.App, cliToken string) func(*core.RequestEvent)
 			if st == http.StatusForbidden {
 				return evt.ForbiddenError(errMsg, nil)
 			}
+			if estrito {
+				return evt.UnauthorizedError("Informe um token escopado kh_st_* válido com escopo proxy", nil)
+			}
 			return evt.UnauthorizedError("Token local inválido", nil)
 		}
 		if scopedTok != nil && !scopedTok.AllowsAlias(alias) {
 			recordAudit(app, evt, actor, scopedTok.ID, "proxy", "", alias, http.StatusForbidden)
 			return evt.ForbiddenError("Token sem permissão para o alias solicitado", nil)
+		}
+		// Token com allowed_methods: o método real e todo override que seguiria ao provedor precisam estar na lista,
+		// senão um GET com X-HTTP-Method-Override: DELETE fura o somente leitura. Vale para os dois caminhos de autenticação acima.
+		if scopedTok != nil {
+			for _, v := range metodos {
+				for _, m := range strings.Split(v, ",") {
+					if !scopedTok.AllowsMethod(m) {
+						recordAudit(app, evt, actor, scopedTok.ID, "proxy", "", alias, http.StatusForbidden)
+						return evt.ForbiddenError("Token restrito a "+strings.Join(scopedTok.AllowedMethods, ", ")+": verbo HTTP recusado", nil)
+					}
+				}
+			}
 		}
 
 		hasExplicitNS := evt.Request.Header.Get("X-KeyHybrid-Namespace") != "" || evt.Request.URL.Query().Has("namespace")
@@ -1879,6 +1954,11 @@ func proxyServiceHandler(app core.App, cliToken string) func(*core.RequestEvent)
 			recordAudit(app, evt, actor, tokenIDOf(scopedTok), "proxy", ns, alias, http.StatusBadRequest)
 			return evt.BadRequestError("Caminho fora do destino da chave", err)
 		}
+		// Depois do buildProxyTarget, que já barrou "..", "//" e %2f/%2e/%5c: aqui rest é o caminho que vai ao provedor
+		if scopedTok != nil && (!scopedTok.AllowsPath(rest) || trocaDeRota && len(scopedTok.AllowedPaths) > 0) {
+			recordAudit(app, evt, actor, scopedTok.ID, "proxy", ns, alias, http.StatusForbidden)
+			return evt.ForbiddenError("Token restrito a prefixos de rota: este não está na lista", nil)
+		}
 
 		authName, authPrefix := rec.GetString("auth_header"), rec.GetString("auth_prefix")
 		if authName == "" {
@@ -1930,9 +2010,11 @@ func registrarRotasDeChavesWithConfig(r *router.Router[*core.RequestEvent], app 
 			nsFilter = norm
 		}
 
+		// De fora, no --remote-minimal, a listagem só sai com kh_st_ de escopo list: nem o token local nem a vista pública
+		deFora := cfg.RemoteMinimal && !pedidoLocal(evt.Request)
 		var scopedTok *ServiceToken
 		authorized := false
-		if tokenValid(evt.Request, cliToken) {
+		if !deFora && tokenValid(evt.Request, cliToken) {
 			authorized = true
 		} else if candidate := extractRequestToken(evt.Request); strings.HasPrefix(candidate, scopedTokenPrefix) {
 			tok, st, errMsg := authenticateScopedToken(app, candidate)
@@ -1953,7 +2035,7 @@ func registrarRotasDeChavesWithConfig(r *router.Router[*core.RequestEvent], app 
 			}
 			scopedTok = tok
 			authorized = true
-		} else if cfg.RequireScopedTokens {
+		} else if cfg.RequireScopedTokens || deFora {
 			recordAudit(app, evt, "anonymous", "", "keys.list", nsFilter, "", http.StatusUnauthorized)
 			return evt.UnauthorizedError("Autenticação obrigatória no modo estrito", nil)
 		}
@@ -2378,7 +2460,7 @@ func proxyChatWithConfig(app core.App, cliToken string, cfg ServerConfig) func(*
 				status = http.StatusForbidden
 				return evt.JSON(http.StatusForbidden, map[string]any{"error": "Token sem permissão para o alias solicitado"})
 			}
-			requestedAlias, st, errBody = v1AliasWithList(cleanA, allRecords, !cfg.RequireScopedTokens)
+			requestedAlias, st, errBody = v1AliasWithList(cleanA, allRecords, !soEscopado(cfg, evt.Request))
 			if st != 0 {
 				status = st
 				return evt.JSON(st, errBody)
