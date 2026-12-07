@@ -1672,7 +1672,9 @@ func registrarRotasDoGateway(r *router.Router[*core.RequestEvent], app core.App,
 			"status":                "healthy",
 			"app":                   "KeyHybrid Gateway",
 			"require_scoped_tokens": cfg.RequireScopedTokens,
-			"timestamp":             time.Now().Format(time.RFC3339),
+			// sem isto, quem olha o health de fora vê só o "false" acima e conclui que o gateway está aberto (#105)
+			"remote_minimal": cfg.RemoteMinimal,
+			"timestamp":      time.Now().Format(time.RFC3339),
 		})
 	})
 
