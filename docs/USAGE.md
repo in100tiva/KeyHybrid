@@ -273,19 +273,96 @@ curl -s -o /dev/null -w '%{http_code}\n' -X DELETE -H "X-API-Key: $KH_TOKEN" \
   https://kh.exemplo.com/proxy/plane/api/v1/workspaces/minha-equipe/projects/x/                                        # 403
 ```
 
-O segundo comando finge ser local com o `Host`. Se ele ou o primeiro responder `401` ou `200`, o que está na frente do gateway esconde a origem do pedido e a trava não vale: troque por um proxy que acrescente o cabeçalho, ou use a forma (b). Uma recusa do próprio proxy para o `Host` forjado (`400`, `404`, `421`) também serve. Cada recusa de verbo ou de rota fica na auditoria, com o id do token.
+O segundo comando finge ser local com o `Host`. Se ele ou o primeiro responder `401` ou `200`, o que está na frente do gateway esconde a origem do pedido e a trava não vale: troque por um proxy que acrescente o cabeçalho, ou use a forma (b). Uma recusa do próprio proxy para o `Host` forjado (`400`, `404`, `421`) também serve. Cada recusa de verbo ou de rota fica na auditoria, com o id do token. A lista inteira, com o que cada falha indica, está em [Sondas completas](#sondas-completas).
 
 **6. Revogue quando terminar:** `kh token revoke <id>`, na máquina do gateway. Vale na chamada seguinte.
 
 **`kh` dentro da VM.** `KH_GATEWAY=https://kh.exemplo.com` exige `KEYHYBRID_TLS_CA` (ou `KEYHYBRID_TLS_CERT`/`KEYHYBRID_TLS_KEY` para mTLS, ou `KEYHYBRID_ALLOW_HTTPS=1` para a CA do sistema). `kh list` funciona com um `kh_st_` de escopo `list` em `KH_TOKEN`. Algumas VMs trocam o token do ambiente por um marcador e o proxy de saída põe o valor real na rede; aí o `kh run` não vê o prefixo `kh_st_` e mandaria o marcador no cabeçalho do token de revelação. `KH_TOKEN_SCOPED=1` força o cabeçalho `X-KeyHybrid-Token`. Só vale com `KH_TOKEN` ou `KEYHYBRID_TOKEN` definidos.
 
-**Limites:**
+### Windows com Cloudflare Tunnel
+
+Conferido em 06/12/2026 com Windows 11, o app instalado pelo `-setup.exe` e `cloudflared` 2026.12.0. É a forma (a): o túnel é um proxy HTTP que repassa o nome público no `Host` e sempre acrescenta `X-Forwarded-For`, então todo pedido que chega por ele conta como de fora.
+
+```powershell
+# 1. Túnel rápido, sem conta. Anote o host *.trycloudflare.com que ele imprime
+cloudflared tunnel --no-autoupdate --url http://127.0.0.1:8090
+
+# 2. Em outro terminal, com o app aberto: pare o gateway que ele subiu e suba um com o host do túnel
+$srv = (Get-Process keyhybrid-server | Select-Object -First 1).Path
+Stop-Process -Name keyhybrid-server
+& $srv serve --http=127.0.0.1:8090 --allowed-hosts=<host do túnel> --remote-minimal
+```
+
+- `$srv` é o binário que o app instalou: `$env:LOCALAPPDATA\KeyHybrid\server\keyhybrid-server.exe` pelo `-setup.exe`. No Windows não existe o atalho `kh`: onde esta página diz `kh token …` ou `kh list`, use `& $srv token …` e `& $srv list`.
+- O app não passa flags ao gateway: ele usa o que já estiver escutando em `127.0.0.1:8090` e só sobe um (sem flags) quando não há nenhum. Com o gateway do passo 2 no ar, o app continua administrando normalmente.
+- Antes do passo 2, as rotas do gateway (o health, por exemplo) respondem `403 Host não permitido` pelo túnel. Se o túnel cair e voltar com outro host, o gateway antigo volta a recusar: falha fechado.
+- O host do túnel rápido muda a cada execução e o DNS dele pode levar de 1 a 3 minutos para responder. Para um endereço fixo, use um túnel nomeado no seu domínio (exige conta na Cloudflare).
+- Um `Host` forjado (`127.0.0.1:8090`) é recusado pela própria Cloudflare com `403`, antes de chegar ao gateway.
+
+### Token como segredo de rede
+
+Algumas plataformas de agente (o Antigravity, por exemplo) não põem o token no ambiente da VM: guardam-no como segredo de rede preso ao host do gateway, e o agente só escreve o nome da variável. Conferido em 07/12/2026 com o Antigravity, com `GET` e `PATCH` pelo túnel acima. Para isso funcionar:
+
+- **O agente manda `Authorization: Bearer $KH_TOKEN`.** O gateway aceita o `kh_st_` assim no `/proxy` e na listagem, apaga o token e manda a chave real no cabeçalho do alias.
+- **Precedência**, se o pedido trouxer mais de um: `X-KeyHybrid-Token`, depois `Authorization: Bearer`, depois o cabeçalho do alias. Por isso a sonda de token inválido abaixo usa `X-KeyHybrid-Token`: ela dá `401` mesmo que a plataforma injete o `Bearer` válido em todo pedido.
+- Cadastre o segredo só para o host do gateway. Se a URL do túnel mudar, o segredo precisa apontar para o host novo.
+
+### Sondas completas
+
+Rode da VM, uma vez, antes de liberar o trabalho. `T` é `-H "Authorization: Bearer $KH_TOKEN"`; o exemplo usa o alias `plane` e um token com `--scopes proxy,list`, `--methods GET,POST,PATCH` e um prefixo em `--paths`. As sondas 7 e 8 dependem dessas restrições: na 7, use um verbo que o token não libera. Se o token não tem `--methods` (nem `--read-only`), pule a 7; se não tem `--paths`, pule a 8. Nesses casos o pedido seguiria para a API com a chave real.
+
+| # | Pedido | Esperado |
+| --- | --- | --- |
+| 1 | `GET /api/keyhybrid/health`, sem token | `200`, com `"remote_minimal": true` |
+| 2 | `GET /api/keyhybrid/keys` com `T` | `200`, só os aliases do token. Com token sem o escopo `list` (o do passo 3 é só `proxy`), `403`, e isso não é falha |
+| 3 | `GET /proxy/plane/<caminho liberado>` com `T` | `200` da API |
+| 4 | `GET /api/keyhybrid/tokens` com `T` | `403` |
+| 5 | O pedido 4 com `-H 'Host: 127.0.0.1:8090'` | `403` (ou `400`, `404`, `421` do proxy). Nunca `200` nem `401` |
+| 6 | `POST /api/keyhybrid/reveal` com `T` e corpo `{}` | `403` |
+| 7 | `DELETE /proxy/plane/<caminho liberado>/x` com `T` | `403` (verbo fora da lista) |
+| 8 | `GET /proxy/plane/<caminho fora do prefixo>` com `T` | `403` (rota fora da lista) |
+| 9 | O pedido 3 com `-H 'X-KeyHybrid-Token: kh_st_invalido'` | `401` |
+
+O health mostra `"require_scoped_tokens": false` quando só o `--remote-minimal` está ligado. Isso é normal: `require_scoped_tokens` é o modo que exige `kh_st_` também de quem está na máquina do gateway; o que fecha o acesso de fora é o `remote_minimal`, e a prova são as sondas 4 e 5 (a 6 dá `403` de qualquer forma, porque o token do agente não tem o escopo `reveal`).
+
+**Se a 3 não der `200`:**
+
+| Resposta | Causa | Correção |
+| --- | --- | --- |
+| `403 Host não permitido` | O gateway não tem esse host em `--allowed-hosts` | Suba o gateway com o host atual do túnel |
+| `401` do gateway (`{"data":{},"message":…}`) | Token errado, revogado ou expirado, ou a plataforma não injetou o segredo | Confira com `kh token list` e o cadastro do segredo |
+| `403` em texto puro, `destino bloqueado por política anti-SSRF` | Resposta do gateway, não da API: a URL base do alias resolve para endereço de loopback, privado ou link-local | Use uma URL base pública. `KEYHYBRID_ALLOW_PRIVATE_UPSTREAMS=1` libera destino privado, para todos os aliases |
+| `401`/`403` da API (outro formato de corpo) | A API recusou a chave real: o alias manda no cabeçalho errado, ou a chave não vale mais | Veja `auth_header` em `GET /api/keyhybrid/keys` com o token local e regrave a chave no app com o **Cabeçalho** certo |
+| `000` ou erro de DNS | O túnel ainda não propagou, ou a rede da VM bloqueia o host | Espere alguns minutos; confira a lista de destinos permitidos da VM |
+
+### Prompt modelo para o agente
+
+Cole no início da tarefa, trocando o que está entre `<>`. O [AGENTS.md](../AGENTS.md) traz as mesmas regras para o agente que tem o repositório à mão.
+
+```text
+Você roda numa VM remota. Para a API <nome>, use só o gateway KeyHybrid:
+- URL: export KH_GATEWAY=<https://host-do-gateway>
+- Token: KH_TOKEN é um segredo que você nunca vê. Escreva sempre -H "Authorization: Bearer $KH_TOKEN".
+- Chamada: curl -sS -H "Authorization: Bearer $KH_TOKEN" "$KH_GATEWAY/proxy/<alias>/<caminho da API>"
+- O token tem os escopos <proxy | proxy,list> e só permite <verbos> em <prefixos de rota>. Fora disso o gateway responde 403, de propósito.
+
+Regras:
+- Não existe chave real da API na VM. Não procure, não peça e não use outra credencial dessa API que encontrar no ambiente.
+- Nunca imprima nem grave o token. Nada de curl -v, set -x, env ou printenv.
+- 401 do gateway: pare e me avise. 403: não contorne, relate a chamada. 429: espere 30 s (ou o Retry-After, se a API mandar) e repita, no máximo 5 vezes.
+- "require_scoped_tokens": false no health é esperado; o que vale de fora é "remote_minimal": true.
+
+Antes de qualquer trabalho, rode as 9 sondas abaixo uma única vez, registre só o código HTTP e me entregue a tabela esperado x obtido. Se alguma fugir do esperado, pare.
+<tabela de sondas desta página, com os caminhos da sua API e, na 7, um verbo que o token não libera>
+```
+
+### Limites
 
 - Dentro dos verbos e prefixos liberados, o token tem o poder da chave. `GET` só protege contra escrita em API que respeita a semântica do verbo; o corpo e a query não são conferidos, então um token com `POST` não impede `PUT`/`DELETE` em provedor que aceite `_method` no corpo do formulário.
 - A resposta do provedor chega inteira ao agente. Um endpoint que ecoe o cabeçalho de autenticação entrega a chave: restrinja os prefixos.
 - `kh run` em VM remota entrega o segredo ao processo da VM e, com `--remote-minimal`, o `/reveal` nem atende de fora. Use o `/proxy`.
 - Cada pedido recusado com `401` ou `403` em `/proxy`, `/v1` e na listagem grava uma linha na auditoria, mesmo sem token. Quem alcança o host público faz o banco crescer: limite a taxa no proxy ou no firewall, ou exija mTLS (`--tls-client-ca`).
-- A trava depende de o gateway enxergar a origem do pedido: veja o item 2 e confira com o item 5.
+- A trava depende de o gateway enxergar a origem do pedido: veja o passo 2 da receita e confira com as sondas 4 e 5.
 - Quem controla a máquina do gateway, ou o proxy reverso dela, controla tudo.
 
 Modelo de ameaça: [SECURITY.md](../SECURITY.md#gateway-exposto-fora-da-máquina).

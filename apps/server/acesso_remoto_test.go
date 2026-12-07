@@ -192,6 +192,14 @@ func TestAvisoDeExposicao(t *testing.T) {
 	}
 }
 
+// Sem a flag, o health diz remote_minimal false (o caso true está em TestRemoteMinimalTravaAdministracao).
+func TestHealthInformaRemoteMinimalDesligado(t *testing.T) {
+	mux, _, _ := fullTestServer(t, abrirVaultEm(t, t.TempDir()), ServerConfig{}, newSecretBroker())
+	if res := chamarLocal(t, mux, http.MethodGet, "/api/keyhybrid/health", "", nil); !strings.Contains(res.Body.String(), `"remote_minimal":false`) {
+		t.Errorf("health do gateway padrão = %s (queria remote_minimal false)", res.Body.String())
+	}
+}
+
 // Com --remote-minimal, quem vem de fora só alcança /proxy, /v1, health e a listagem, e só com kh_st_.
 func TestRemoteMinimalTravaAdministracao(t *testing.T) {
 	globalTokenLimiter.reset("")
@@ -280,9 +288,11 @@ func TestRemoteMinimalTravaAdministracao(t *testing.T) {
 		t.Fatalf("chaves depois das tentativas de fora = %d, queria 1", len(recs))
 	}
 
-	// health segue aberto para o monitor de fora
-	if res := chamarDe(t, mux, parDeFora, hostDeFora, http.MethodGet, "/api/keyhybrid/health", "", nil); res.Code != http.StatusOK {
-		t.Errorf("health de fora = %d", res.Code)
+	// health segue aberto para o monitor de fora, e diz que o modo está ligado: só com o
+	// "require_scoped_tokens": false, um agente remoto conclui que o gateway está aberto
+	if res := chamarDe(t, mux, parDeFora, hostDeFora, http.MethodGet, "/api/keyhybrid/health", "", nil); res.Code != http.StatusOK ||
+		!strings.Contains(res.Body.String(), `"remote_minimal":true`) {
+		t.Errorf("health de fora = %d %s (queria 200 com remote_minimal true)", res.Code, res.Body.String())
 	}
 
 	// Listagem de fora: só com kh_st_ de escopo list, e só o que o token alcança

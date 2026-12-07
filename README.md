@@ -129,7 +129,7 @@ curl http://127.0.0.1:8090/v1/chat/completions \
 
 Chaves de serviço (Vercel, Supabase, GitHub), `kh run`, `kh list` e limitações conhecidas: **[docs/USAGE.md](docs/USAGE.md)**.
 
-Agentes: prefira `/proxy` → `/v1` → `kh run --proxy` → `kh run` (só no último o segredo entra no processo); tabela por provedor em **[docs/USAGE.md](docs/USAGE.md#kh-run---proxy)**.
+Agentes: prefira `/proxy` → `/v1` → `kh run --proxy` → `kh run` (só no último o segredo entra no processo); tabela por provedor em **[docs/USAGE.md](docs/USAGE.md#kh-run---proxy)**. Agente em outra máquina (VM de nuvem, Antigravity, CI) usa o `/proxy` com um token escopado e sem receber a chave: **[docs/USAGE.md](docs/USAGE.md#agentes-em-vm-remota)**. O que o agente precisa saber está em **[AGENTS.md](AGENTS.md)**.
 
 ## Rodar com Docker
 
@@ -184,6 +184,7 @@ Guia completo em **[docs/INSTALL.md](docs/INSTALL.md)**.
 
 - **[docs/INSTALL.md](docs/INSTALL.md)** — build do zero, dependências por sistema e empacotamento.
 - **[docs/USAGE.md](docs/USAGE.md)** — gateway, aliases, `kh run` e integração com agentes.
+- **[AGENTS.md](AGENTS.md)** — guia curto para o agente de IA que usa o gateway: como chamar, o que cada resposta significa e o que não fazer.
 - **[docs/SPEC-cofre-universal.md](docs/SPEC-cofre-universal.md)** — modelo de dados, criptografia e ciclo de vida da chave mestra.
 - **[Site de documentação](https://in100tiva.github.io/KeyHybrid/)** — versão navegável publicada no GitHub Pages.
 
